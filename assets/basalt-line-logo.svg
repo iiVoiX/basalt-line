@@ -1,0 +1,6 @@
+<svg width="480" height="112" viewBox="0 0 480 112" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="basalt-line">
+  <polygon points="60,56 48,77 24,77 12,56 24,35 48,35" fill="none" stroke="#334155" stroke-width="5" stroke-linejoin="round"/>
+  <polygon points="45,56 41,64 31,64 27,56 31,48 41,48" fill="#f59e0b"/>
+  <text x="78" y="60" font-family="system-ui, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" fill="#0f172a">basalt<tspan fill="#f59e0b">-line</tspan></text>
+  <text x="79" y="86" font-family="system-ui, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" letter-spacing="1.5" fill="#64748b">INTEL ARC · B-LINE ENGINE · BASALT CONSOLE</text>
+</svg>

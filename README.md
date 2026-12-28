@@ -1,78 +1,187 @@
-# basalt-line
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/basalt-line-logo-dark.svg">
+    <img src="assets/basalt-line-logo.svg" alt="basalt-line" width="480">
+  </picture>
+</p>
 
-**B-Line's Intel Arc inference engine, driven by Basalt's console — tuned for 16 GB Arc cards (Pro B50).**
+<h3 align="center">B-Line's Intel Arc inference engine, driven by Basalt's console —<br>hot/cold-tuned for 16 GB Arc cards (Pro B50).</h3>
 
-`basalt-line` combines two projects into one stack:
+<p align="center">
+  <a href="https://github.com/nxtlvlyt/b-line"><img src="https://img.shields.io/badge/engine-b--line-16a34a?style=flat-square&logo=github&logoColor=white" alt="B-Line engine"></a>
+  <a href="https://github.com/jesdga95/basalt"><img src="https://img.shields.io/badge/console-basalt-8b5cf6?style=flat-square&logo=github&logoColor=white" alt="Basalt console"></a>
+  <a href="https://github.com/Niluthon/xenithium"><img src="https://img.shields.io/badge/built%20on-Xenithium-64748b?style=flat-square" alt="Built on Xenithium"></a>
+  <img src="https://img.shields.io/badge/GPU-Intel%20Arc%20Pro%20B50-0071c5?style=flat-square&logo=intel&logoColor=white" alt="Intel Arc Pro B50">
+  <img src="https://img.shields.io/badge/model-Qwen4--35B--A3B%20int4-f59e0b?style=flat-square" alt="Qwen4-35B-A3B int4">
+</p>
 
-- **[B-Line](https://github.com/nxtlvlyt/b-line)** — a C++20/SYCL/XMX LLM inference engine for Intel Arc
-  GPUs, built on [Niluthon's Xenithium](https://github.com/Niluthon/xenithium). Headless,
+<p align="center">
+  <a href="#what-this-is">What this is</a> ·
+  <a href="#how-it-fits-together">Architecture</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#qwen4-on-16-gb-cards">B50 tuning</a> ·
+  <a href="#status">Status</a> ·
+  <a href="#credits--licenses">Credits</a>
+</p>
+
+---
+
+## What this is
+
+Two projects, one stack:
+
+- **[B-Line](https://github.com/nxtlvlyt/b-line)** — a C++20/SYCL/XMX LLM inference engine for
+  Intel Arc GPUs, built on [Niluthon's Xenithium](https://github.com/Niluthon/xenithium). Headless,
   OpenAI-compatible server (`xenithium-server`) plus CLI tooling.
 - **[Basalt](https://github.com/jesdga95/basalt)** — a dependency-free vanilla-JS web console for
   local inference: streaming chat, request inspector, slot and VRAM controls.
 
-The goal is **not** a reskin of B-Line's own dashboard. B-Line's UI is gone; instead, Basalt's
-frontend — UI *and* functions — is served verbatim by a small Python adapter on top of B-Line's
-backend, so the whole stack keeps B-Line's engine performance and Intel Arc support while presenting
-the console Basalt was built to provide.
+The goal is **not a reskin**. B-Line's own dashboard is gone; instead, **Basalt's frontend — UI
+*and* functions — is served verbatim** by a small Python adapter on top of B-Line's backend. You
+keep B-Line's engine performance and Intel Arc support, and get the console Basalt was built to
+provide, in front of it.
+
+---
 
 ## How it fits together
 
-```
-Browser
-  │   Basalt console (static assets, verbatim copy of jesdga95/basalt)
-  ▼
-scripts/bline-router.py     one port: serves the console + /api-monitor, handles auth
-  ▼
-scripts/bline_basalt.py     adapter: Basalt's API  ⇄  OpenAI-compatible calls
-  ▼
-xenithium-server            B-Line engine (SYCL/XMX on Intel Arc), e.g. Qwen4-35B-A3B
+```mermaid
+flowchart LR
+    browser(["🖥️ Browser<br/>Basalt console"]) -->|"HTTP · one port"| router["scripts/bline-router.py<br/>static assets · /api-monitor · auth"]
+    router --> adapter["scripts/bline_basalt.py<br/>Basalt API ⇄ OpenAI"]
+    adapter --> engine["xenithium-server<br/>B-Line engine · SYCL / XMX"]
+    engine --> gpu[("Intel Arc Pro B50<br/>Qwen4-35B-A3B int4")]
 ```
 
-Both pieces live in B-Line's `scripts/` directory: the adapter (`bline_basalt.py`, class
-`BasaltConsole`) and the copied frontend (`ui-basalt/`). The router replaces B-Line's old UI
-entirely — start it with `scripts/bline-router.py`, open the console on the same port.
+| Piece | What it does |
+|---|---|
+| `scripts/ui-basalt/` | verbatim copy of Basalt's web console (`serve/web/`), unmodified |
+| `scripts/bline_basalt.py` | the adapter: translates Basalt's API into OpenAI-compatible calls (class `BasaltConsole`) |
+| `scripts/bline-router.py` | one port: serves the console **and** the adapter, `/api-monitor`, auth; replaces B-Line's old UI entirely |
+| `xenithium-server` | B-Line's engine — SYCL/XMX on Intel Arc, OpenAI-compatible |
 
-## Qwen4 on 16 GB cards (the B50 work)
+---
+
+## Quick start
+
+```bash
+# 1) engine on a 16 GB card (Pro B50 class; SMALL=12 for B580-class cards)
+SMALL=16 scripts/b70/serve-smallcard.sh
+
+# 2) Basalt console in front of it — open the URL it prints
+python3 scripts/bline-router.py        # POSIX only (WSL2 / Linux)
+```
+
+Curious how many experts fit on your card? The budget is host-only arithmetic — no GPU needed:
+
+```bash
+python3 scripts/smallcard-budget.py --wsl   # WSL2 fit; drop --wsl for native Linux
+```
+
+---
+
+## Qwen4 on 16 GB cards
 
 Qwen4-35B-A3B int4 does not fit wholly into 16 GB of VRAM. The supported route is the
-**smallcard** path, documented in B-Line's `docs/SMALLCARD.md`:
+**smallcard** path (B-Line's `docs/SMALLCARD.md`): the hottest experts live on the card, the rest
+are pinned in host RAM and read over PCIe. What makes it fast on a 16 GB card:
 
-- **Hot/cold expert split** — the hottest ~6,300 experts stay on the card, the rest are pinned in
-  host RAM and read over PCIe (`XEN_MOE_CPU=auto`). Entry point:
-  `SMALL=16 scripts/b70/serve-smallcard.sh` (Pro B50 class; `SMALL=12` for B580-class cards).
-- **DFlash2 drafter** — speculative decoding (~3× accepted tokens per step), auto-located from the
-  two folder conventions in the wild.
-- **Hot-rank seeding** — a recorded expert ranking ships with the repo, so the *second* start
-  already places experts by measured route counts (~85/104 → ~152/215 tok/s chat/code on the
-  reference 16 GB-class run).
-- **WSL2 support** — under WSL2 the engine cannot read the card's free memory; it estimates it
-  from the card's Level Zero total less `XEN_WSL_VRAM_MARGIN_GIB` (`docs/wsl.md`).
-  `serve-smallcard.sh` sets a 0.5 GiB margin and an idle keep-alive under WSL2, and drops to
-  low-RAM mode (`XEN_PLE_RESIDENT=0`, 3 GiB prefix cache) when the VM has less than ~30 GiB
-  available.
-- **`scripts/smallcard-budget.py --wsl`** — host-only arithmetic for the fit: ~6,319 hot experts
-  native vs ~4,664 (1.0 GiB margin) / ~4,995 (0.5 GiB margin) under WSL2, of 10,240 total.
-- **`scripts/bline-setup.py`** — detects a B50/B580 (natively or under WSL2) and prints a NOTE in
-  the execution plan pointing at this path; it is never picked or started automatically.
+<details>
+<summary><b>Hot / cold expert split</b> · <code>XEN_MOE_CPU=auto</code> — the hottest ~6,300 of 10,240 experts on the card, the rest pinned in host RAM</summary>
 
-Speed figures are calibrated from one capped B70 run and remain estimates until measured on real
-B50 hardware; the tuning knobs (`XEN_MOE_CPU_THREADS`, `XEN_WSL_VRAM_MARGIN_GIB`, `XEN_CONTEXT`,
-`XEN_PREFILL_CHUNK`, `XEN_PLE_RESIDENT`, `XEN_WSL_KEEPALIVE_S`) and a bench procedure are
-described in `docs/SMALLCARD.md`.
+<br>
+
+Entry point: `SMALL=16 scripts/b70/serve-smallcard.sh`. The hot set follows the traffic; the cold
+experts' share is computed by the CPU when it helps. `scripts/bline-setup.py` detects a B50/B580
+(natively or under WSL2) and prints a NOTE pointing at this path — it is never picked or started
+automatically.
+</details>
+
+<details>
+<summary><b>DFlash2 drafter</b> · speculative decoding — <code>1.01 → 3.59</code> accepted tokens per step, roughly <b>3×</b></summary>
+
+<br>
+
+`XEN_DRAFTER=1` with the drafter auto-located from the two folder conventions in the wild
+(`~/models-qwen4/…`, `~/models-src/…`). Costs ~0.33 GiB of VRAM — worth ~330 hot experts back.
+</details>
+
+<details>
+<summary><b>Hot-rank seeding</b> — the <i>second</i> start already places experts by measured route counts</summary>
+
+<br>
+
+A recorded expert ranking ships with the repo: ~<code>85/104 → ~152/215 tok/s</code> chat/code on
+the reference 16 GB-class run.
+</details>
+
+<details>
+<summary><b>WSL2</b> · the engine cannot read the card's free memory — it estimates it</summary>
+
+<br>
+
+Under WSL2 the engine estimates free VRAM from the card's <code>14.30 GiB</code> Level Zero total
+less <code>XEN_WSL_VRAM_MARGIN_GIB</code> (<code>docs/wsl.md</code>). <code>serve-smallcard.sh</code>
+sets a <code>0.5 GiB</code> margin and an idle keep-alive, and drops to low-RAM mode
+(<code>XEN_PLE_RESIDENT=0</code>, 3 GiB prefix cache) when the VM has less than ~30 GiB available.
+</details>
+
+<details>
+<summary><b>The fit</b> · how many hot experts survive, by environment — <code>scripts/smallcard-budget.py</code></summary>
+
+<br>
+
+| Environment | Hot experts | Share of 10,240 | Cold experts in RAM |
+|---|---:|---:|---:|
+| native Linux | 6,319 | 62 % | 5.9 GiB |
+| WSL2, margin 1.0 GiB | 4,664 | 46 % | 8.4 GiB |
+| WSL2, margin 0.5 GiB *(default)* | 4,995 | 49 % | 7.9 GiB |
+
+</details>
+
+<details>
+<summary><b>The knobs</b> · everything <code>serve-smallcard.sh</code> writes into the env file</summary>
+
+<br>
+
+| Knob | Value | What it buys |
+|---|---|---|
+| `XEN_CONTEXT` | `131072` | 128K context; every GiB more is ~660 hot experts less |
+| `XEN_KV` | `int8-v4` | KV pool 1.1 GiB (int8 keys, int4 values) |
+| `XEN_RESERVE` | `0.75` | VRAM headroom floor (OUT_OF_RESOURCES below ~100 MiB) |
+| `XEN_PREFILL_CHUNK` | `1024` | the 4,096 default costs 1.6 GiB more scratch |
+| `XEN_MOE_CPU_THREADS` | auto (cores − 2, floor 6) | PCIe read threads for the cold experts |
+| `XEN_PLE_RESIDENT` | `1`, `0` under ~30 GiB RAM | the 21.1 GB engram table stays resident in RAM |
+| `XEN_WSL_VRAM_MARGIN_GIB` | `0.5` (WSL2) | margin for the free-VRAM estimate |
+| `XEN_WSL_KEEPALIVE_S` | set under WSL2 | idle keep-alive |
+| `XEN_DRAFTER` / `XEN_DRAFTER_MODEL` | on / DFlash2 | speculative decoding (~3×) |
+
+</details>
+
+> [!NOTE]
+> Speed figures are calibrated from one capped B70 run and remain **estimates** until measured on
+> real B50 hardware. The bench procedure (`scripts/b70/bench.sh`, one knob at a time, correctness
+> gate against `XEN_MOE_CPU=off`) is described in `docs/SMALLCARD.md`.
+
+---
 
 ## Status
 
-- **Basalt console over B-Line**: verified end-to-end in a real browser against a stub engine
+- **Basalt console over B-Line** — ✅ verified end-to-end in a real browser against a stub engine
   (chat streaming, monitors, controls).
-- **B50 tuning**: implemented and host-side verified (syntax, budget arithmetic, isolated
-  behavior tests); GPU-side numbers await measurement on a real Arc Pro B50.
-- **This repository**: the project README and workspace documentation. The code itself lives in
+- **B50 tuning** — implemented and host-side verified (syntax, budget arithmetic, isolated
+  behavior tests); 🔬 GPU-side numbers await measurement on a real Arc Pro B50.
+- **This repository** — the project README and workspace documentation. The code itself lives in
   the B-Line checkout (adapter + tuning changes) and the unmodified Basalt upstream.
+
+---
 
 ## Credits & licenses
 
-- **B-Line** — nxtlvlyt, Apache-2.0. Built on **Xenithium** by Niluthon.
-- **Basalt** — jesdga95; the console frontend is used verbatim, unmodified.
-- **Xe Serve** — SergioB, Apache-2.0; the idea of running Qwen4 on 10–16 GB cards by keeping most
-  experts in host RAM comes from there.
-- **DFlash2** — the drafter model used for speculative decoding.
+| Project | Credit |
+|---|---|
+| [B-Line](https://github.com/nxtlvlyt/b-line) | nxtlvlyt, Apache-2.0 — the Intel Arc engine |
+| [Xenithium](https://github.com/Niluthon/xenithium) | Niluthon — what B-Line is built on |
+| [Basalt](https://github.com/jesdga95/basalt) | jesdga95 — the console frontend, used verbatim, unmodified |
+| Xe Serve | SergioB, Apache-2.0 — the idea of running Qwen4 on 10–16 GB cards by keeping most experts in host RAM |
+| DFlash2 | the drafter model used for speculative decoding |
