@@ -13,7 +13,7 @@
   <a href="https://github.com/Niluthon/xenithium"><img src="https://img.shields.io/badge/built%20on-Xenithium-64748b?style=flat-square" alt="Built on Xenithium"></a>
   <img src="https://img.shields.io/badge/GPU-Intel%20Arc%20Pro%20B50-0071c5?style=flat-square&logo=intel&logoColor=white" alt="Intel Arc Pro B50">
   <img src="https://img.shields.io/badge/model-Qwen4--35B--A3B%20int4-f59e0b?style=flat-square" alt="Qwen4-35B-A3B int4">
-  <img src="https://img.shields.io/badge/platform-Linux%20%2F%20WSL2-fab008?style=flat-square&logo=linux&logoColor=white" alt="Linux / WSL2 only">
+  <img src="https://img.shields.io/badge/platform-Linux-fab008?style=flat-square&logo=linux&logoColor=white" alt="Linux only">
 </p>
 
 <p align="center">
@@ -43,9 +43,8 @@ The goal is **not a reskin**. B-Line's own dashboard is gone; instead, **Basalt'
 keep B-Line's engine performance and Intel Arc support, and get the console Basalt was built to
 provide, in front of it.
 
-> **Linux only.** This stack targets native Linux or WSL2 — the engine (SYCL/XMX), the router and
-> every script are POSIX. There is no Windows build; the "Windows" tips in the docs are all about
-> WSL2, which is Linux.
+> **Linux only.** This stack targets native Linux — the engine (SYCL/XMX), the router and every
+> script are POSIX. There is no Windows build.
 
 ---
 
@@ -75,13 +74,13 @@ flowchart LR
 SMALL=16 scripts/b70/serve-smallcard.sh
 
 # 2) Basalt console in front of it — open the URL it prints
-python3 scripts/bline-router.py        # POSIX only (WSL2 / Linux)
+python3 scripts/bline-router.py        # Linux only
 ```
 
 Curious how many experts fit on your card? The budget is host-only arithmetic — no GPU needed:
 
 ```bash
-python3 scripts/smallcard-budget.py --wsl   # WSL2 fit; drop --wsl for native Linux
+python3 scripts/smallcard-budget.py         # host-only arithmetic, no GPU needed
 ```
 
 ---
@@ -95,7 +94,7 @@ the console and the tuning. What changes day-to-day:
 |---|---|
 | B-Line's own web UI | `python3 scripts/bline-router.py` — the Basalt console on one port; the old `/ui` is retired (`/ui*` returns 404) |
 | Starting the server by hand on a 16 GB card | `SMALL=16 scripts/b70/serve-smallcard.sh` — the `small16` preset |
-| Hand-tuned `models/<id>.env` | Start from `models/presets/qwen4-35b-a3b-small16.env`; `scripts/smallcard-budget.py --wsl` tells you what fits |
+| Hand-tuned `models/<id>.env` | Start from `models/presets/qwen4-35b-a3b-small16.env`; `scripts/smallcard-budget.py` tells you what fits |
 | `scripts/bline-setup.py` | Same script, plus a NOTE in the plan when it spots a 12–16 GB Arc card |
 
 Nothing else changes: `models/` (weights, your own per-model `.env` files), the CLI tooling and
@@ -118,8 +117,7 @@ are pinned in host RAM and read over PCIe. What makes it fast on a 16 GB card:
 
 Entry point: `SMALL=16 scripts/b70/serve-smallcard.sh`. The hot set follows the traffic; the cold
 experts' share is computed by the CPU when it helps. `scripts/bline-setup.py` detects a B50/B580
-(natively or under WSL2) and prints a NOTE pointing at this path — it is never picked or started
-automatically.
+and prints a NOTE pointing at this path — it is never picked or started automatically.
 </details>
 
 <details>
@@ -141,27 +139,13 @@ the reference 16 GB-class run.
 </details>
 
 <details>
-<summary><b>WSL2</b> · the engine cannot read the card's free memory — it estimates it</summary>
+<summary><b>The fit</b> · ~6,300 of 10,240 hot experts on the card — <code>scripts/smallcard-budget.py</code></summary>
 
 <br>
 
-Under WSL2 the engine estimates free VRAM from the card's <code>14.30 GiB</code> Level Zero total
-less <code>XEN_WSL_VRAM_MARGIN_GIB</code> (<code>docs/wsl.md</code>). <code>serve-smallcard.sh</code>
-sets a <code>0.5 GiB</code> margin and an idle keep-alive, and drops to low-RAM mode
-(<code>XEN_PLE_RESIDENT=0</code>, 3 GiB prefix cache) when the VM has less than ~30 GiB available.
-</details>
-
-<details>
-<summary><b>The fit</b> · how many hot experts survive, by environment — <code>scripts/smallcard-budget.py</code></summary>
-
-<br>
-
-| Environment | Hot experts | Share of 10,240 | Cold experts in RAM |
-|---|---:|---:|---:|
-| native Linux | 6,319 | 62 % | 5.9 GiB |
-| WSL2, margin 1.0 GiB | 4,664 | 46 % | 8.4 GiB |
-| WSL2, margin 0.5 GiB *(default)* | 4,995 | 49 % | 7.9 GiB |
-
+On native Linux the card keeps about **6,319** hot experts (62 % of 10,240); the cold remainder is
+pinned in host RAM (~5.9 GiB). <code>scripts/smallcard-budget.py</code> recomputes this for your
+exact machine — host-only arithmetic, no GPU needed.
 </details>
 
 <details>
@@ -177,8 +161,6 @@ sets a <code>0.5 GiB</code> margin and an idle keep-alive, and drops to low-RAM 
 | `XEN_PREFILL_CHUNK` | `1024` | the 4,096 default costs 1.6 GiB more scratch |
 | `XEN_MOE_CPU_THREADS` | auto (cores − 2, floor 6) | PCIe read threads for the cold experts |
 | `XEN_PLE_RESIDENT` | `1`, `0` under ~30 GiB RAM | the 21.1 GB engram table stays resident in RAM |
-| `XEN_WSL_VRAM_MARGIN_GIB` | `0.5` (WSL2) | margin for the free-VRAM estimate |
-| `XEN_WSL_KEEPALIVE_S` | set under WSL2 | idle keep-alive |
 | `XEN_DRAFTER` / `XEN_DRAFTER_MODEL` | on / DFlash2 | speculative decoding (~3×) |
 
 </details>
@@ -196,7 +178,7 @@ sets a <code>0.5 GiB</code> margin and an idle keep-alive, and drops to low-RAM 
   (chat streaming, monitors, controls).
 - **B50 tuning** — implemented and host-side verified (syntax, budget arithmetic, isolated
   behavior tests); 🔬 GPU-side numbers await measurement on a real Arc Pro B50.
-- **Platform** — Linux/WSL2 only, by construction: CI runs on `ubuntu-latest`, all scripts are
+- **Platform** — Linux only, by construction: CI runs on `ubuntu-latest`, all scripts are
   POSIX, no Windows-specific file exists in this repository.
 - **This repository** — the full stack: a snapshot of [B-Line](https://github.com/nxtlvlyt/b-line)
   v1.5.12 (Apache-2.0, upstream `8ae57c1`) with the Basalt console adapter and the B50 tuning on
