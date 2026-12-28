@@ -19,6 +19,7 @@
   <a href="#what-this-is">What this is</a> ·
   <a href="#how-it-fits-together">Architecture</a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#migrating-from-b-line">Migration</a> ·
   <a href="#qwen4-on-16-gb-cards">B50 tuning</a> ·
   <a href="#status">Status</a> ·
   <a href="#credits--licenses">Credits</a>
@@ -77,6 +78,25 @@ Curious how many experts fit on your card? The budget is host-only arithmetic �
 ```bash
 python3 scripts/smallcard-budget.py --wsl   # WSL2 fit; drop --wsl for native Linux
 ```
+
+---
+
+## Migrating from B-Line
+
+Already running `nxtlvlyt/b-line`? The tree is the same — this repository is B-Line v1.5.12 plus
+the console and the tuning. What changes day-to-day:
+
+| Before (b-line) | Now (basalt-line) |
+|---|---|
+| B-Line's own web UI | `python3 scripts/bline-router.py` — the Basalt console on one port; the old `/ui` is retired (`/ui*` returns 404) |
+| Starting the server by hand on a 16 GB card | `SMALL=16 scripts/b70/serve-smallcard.sh` — the `small16` preset |
+| Hand-tuned `models/<id>.env` | Start from `models/presets/qwen4-35b-a3b-small16.env`; `scripts/smallcard-budget.py --wsl` tells you what fits |
+| `scripts/bline-setup.py` | Same script, plus a NOTE in the plan when it spots a 12–16 GB Arc card |
+
+Nothing else changes: `models/` (weights, your own per-model `.env` files), the CLI tooling and
+the OpenAI-compatible API all keep working — the adapter speaks OpenAI to the engine, so existing
+scripts and clients are unaffected. The recorded expert ranking (`models/hot-rank/`) ships with
+the repo, so the second start is already seeded.
 
 ---
 
