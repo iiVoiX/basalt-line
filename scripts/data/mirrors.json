@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "note": "Mirrors are tried in order. Every file is checked against the sha256 (or git-blob sha1 for small non-LFS files) list that ships with the installer, so a mirror is never trusted for content, only for bandwidth. opt_in mirrors (third parties) are used only with --mirror NAME or --allow-opt-in-mirrors. The revs here are the ones scripts/install.sh pins.",
+  "targets": {
+    "qwen4-35b-a3b-bline-int4": {
+      "manifest": "qwen4-35b-a3b-bline-int4.sha256",
+      "sums_file": "SHA256SUMS",
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int4/resolve/{rev}/{path}",
+          "rev": "d22d73d8e36bb86eaa60c696c576925df694e557",
+          "auth_env": "HF_TOKEN"
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/nxtlvltech/Qwen4-35B-A3B-B-Line-int4/resolve/{rev}/{path}",
+          "rev": "d22d73d8e36bb86eaa60c696c576925df694e557",
+          "auth_env": null,
+          "opt_in": true
+        }
+      ]
+    },
+    "qwen4-35b-a3b-bline-int8": {
+      "manifest": "qwen4-35b-a3b-bline-int8.sha256",
+      "sums_file": "SHA256SUMS",
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-int8/resolve/{rev}/{path}",
+          "rev": "2cbb88a9619d1c8455d9f6b290d703a784acd087",
+          "auth_env": "HF_TOKEN"
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/nxtlvltech/Qwen4-35B-A3B-B-Line-int8/resolve/{rev}/{path}",
+          "rev": "2cbb88a9619d1c8455d9f6b290d703a784acd087",
+          "auth_env": null,
+          "opt_in": true
+        }
+      ]
+    },
+    "qwen4-35b-a3b-dflash2": {
+      "manifest": "qwen4-35b-a3b-dflash2.sha256",
+      "sums_file": null,
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4/resolve/{rev}/{path}",
+          "rev": "99772ed0c7b45cf7c1a4cced3c1a8891c884301b",
+          "auth_env": "HF_TOKEN"
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/nxtlvltech/Qwen4-35B-A3B-B-Line-DBlaze-V4/resolve/{rev}/{path}",
+          "rev": "99772ed0c7b45cf7c1a4cced3c1a8891c884301b",
+          "auth_env": null,
+          "opt_in": true
+        }
+      ]
+    },
+    "qwen38-model": {
+      "manifest": "qwen38-model.sha256",
+      "sums_file": null,
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound/resolve/{rev}/{path}",
+          "rev": "4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897",
+          "auth_env": "HF_TOKEN"
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound/resolve/{rev}/{path}",
+          "rev": "4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897",
+          "auth_env": null,
+          "opt_in": true
+        }
+      ]
+    },
+    "qwen38-drafter": {
+      "manifest": "qwen38-drafter.sha256",
+      "sums_file": null,
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/{rev}/{path}",
+          "rev": "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+          "auth_env": "HF_TOKEN"
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/incoai/Qwen3.8-Flash-Next-DFlash2/resolve/{rev}/{path}",
+          "rev": "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+          "auth_env": null,
+          "opt_in": true
+        }
+      ]
+    },
+    "deepseek41-flash-1214-iq": {
+      "manifest": "deepseek41-flash-1214-iq.sha256",
+      "sums_file": "SHA256SUMS",
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ/resolve/{rev}/{path}",
+          "rev": "main",
+          "auth_env": "HF_TOKEN",
+          "placeholder": false
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ/resolve/{rev}/{path}",
+          "rev": "main",
+          "auth_env": null,
+          "opt_in": true,
+          "placeholder": false
+        }
+      ]
+    },
+    "deepseek41-flash-1214-engram": {
+      "manifest": "deepseek41-flash-1214-engram.sha256",
+      "sums_file": null,
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/{rev}/{path}",
+          "rev": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+          "auth_env": "HF_TOKEN"
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/{rev}/{path}",
+          "rev": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+          "auth_env": null,
+          "opt_in": true
+        }
+      ]
+    }
+  }
+}

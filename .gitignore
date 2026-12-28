@@ -1,4 +1,26 @@
-.claude/
+# B-Line engine ignores (upstream nxtlvlyt/b-line)
+/docs/internal/
+/build/
+/.spike/
+/server.env
+/server.env.*
+/profiles/
+/.cache/
+/.env
+# your own per-model settings (models/<id>.env, models/<id>.tp<N>.env) and anything else you keep in models/;
+# the shipped settings are models/presets/
+/models/*
+!/models/presets/
+!/models/hot-rank/
+api-key
 __pycache__/
 *.pyc
-smoke-test/*.log
+/dist/
+
+# workspace-only: nested upstream checkouts, the smoke-test stack, local docs
+/b-line/
+/basalt/
+/smoke-test/
+/.claude/
+/ANALYSE-bline-basalt.md
+/B50-Tuning-Runbook.md

@@ -1,0 +1,13 @@
+# Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
+* text=auto
+*.sh        text eol=lf
+Dockerfile  text eol=lf
+*.yaml      text eol=lf
+*.cmake     text eol=lf
+*.env       text eol=lf
+docker/deps.lock text eol=lf
+tools/bench/corpus/** text eol=lf
+CMakeLists.txt text eol=lf
+docker/keys/** -text
+# the official Qwen4 tokenizer / template files byte for byte (its chat_template.jinja has CRLF line ends)
+tests/data/qwen4/** -text

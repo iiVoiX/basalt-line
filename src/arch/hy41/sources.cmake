@@ -1,0 +1,23 @@
+xenithium_arch_sources(hy41
+  HOST
+    config.cpp
+    engram.cpp
+    host_ops.cpp
+    arch.cpp
+    hy41_cpu_moe.cpp
+  DEVICE
+    weights.cpp
+    kernels.cpp
+    dense_quant_kernels.cpp
+    hy41_moe_esimd.cpp
+    hy41_iq_loader.cpp
+    hy41_dfly21.cpp
+    hy41_tail_v4.cpp
+    model.cpp
+  SERVE
+    serve.cpp
+)
+set_source_files_properties(
+  ${CMAKE_CURRENT_LIST_DIR}/hy41_cpu_moe.cpp
+  PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c"
+)

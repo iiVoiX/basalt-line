@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+#
+# bline_basalt.py - the Basalt-style console (the frontend copied from Basalt's serve/web into
+# scripts/ui-basalt/) served by the B-Line router. One origin: the page at "/", the Requests view at
+# "/api-monitor", its assets under "/web/" and "/fonts/", and the API the frontend speaks:
+#
+#   GET  api/state/stream   the one state SSE (basalt's frame shape, rebuilt from the pool, the
+#                           MetricsTracker and the per-copy /metrics scrapes)
+#   GET  api/health         alias of the router's /health
+#   GET  api/monitor        the Requests ring (empty until Phase 2; the view renders "none yet")
+#   GET  api/logs, api/logs/stream   the log tail (heartbeat-only SSE for now)
+#   POST v1/load, v1/unload, sleep, wake    the top bar's model controls, mapped onto the pool's
+#                           sleep/wake lifecycle (no-op answers when lifecycle management is off)
+#
+# v1/chat/completions and v1/models keep going to the engine through the router's own proxy - the
+# frontend's relative paths land there unchanged. Python 3 standard library only; loaded by
+# bline-router.py (and bline-ui.py) via importlib.util rooted at this file's directory.
+#
+# The state frame follows Basalt's serve/service_status.py + router_status.py contract closely
+# enough for scripts/ui-basalt to render: engine, live, models[], history, hardware, best, totals,
+# replicas. Fields Basalt fills from engine internals that B-Line does not have (the slot table,
+# per-request transcripts, expert maps, KV spill) stay null/empty; the frontend renders those as
+# "-", which is honest rather than wrong.
+
+import collections
+import http.client
+import json
+import os
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+UI_DIR = os.path.join(HERE, "ui-basalt")
+
+# what may be served from scripts/ui-basalt, by extension
+ASSET_TYPES = {
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".json": "application/json",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/plain; charset=utf-8",
+}
+
+# the same security headers as bline_ui_lib.UI_SECURITY_HEADERS plus font-src 'self' (the Geist
+# woff2 files); the page itself carries no inline script any more (locale-files.js).
+SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+}
+
+SSE_CLIENTS = 8          # Basalt's BoundedSemaphore(8); a ninth stream gets a 503
+HIST_LEN = 240           # samples kept for the hero charts (~4 minutes at 1 s)
+STATE_INTERVAL_S = 1.0   # the frame is rebuilt at most once per second
+HEARTBEAT_S = 15.0       # a comment line so an idle stream is not dropped by a proxy
+
+_PAGE_PATHS = ("/", "/api-monitor", "/api-monitor/")
+_CONTROL_PATHS = ("/v1/load", "/v1/unload", "/sleep", "/wake")
+
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _as_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+class BasaltConsole:
+    """The Basalt console adapter: one instance per router, built in make_handler().
+
+    `h` (the router's request-handler class instance) is passed to dispatch() for every request;
+    the adapter answers through its _send/_err/_log helpers so logging and the key check stay the
+    router's. The state frame is rebuilt on a daemon thread and published over a version counter;
+    each SSE client waits on the condition and writes the frame (or a heartbeat) itself.
+    """
+
+    def __init__(self, pool, key, args, ui=None, tracker=None):
+        self.pool = pool
+        self.key = key
+        self.args = args
+        self.ui = ui                  # the bline_ui_lib module (read_gpu_hwmon and friends)
+        self.tracker = tracker        # MetricsTracker or None
+        self._cv = threading.Condition()
+        self._frame = None
+        self._packed = None
+        self._version = 0
+        self._stop = threading.Event()
+        self._clients = threading.BoundedSemaphore(SSE_CLIENTS)
+        self._hist = {"tok_s": collections.deque(maxlen=HIST_LEN),
+                      "prefill_tok_s_mean": collections.deque(maxlen=HIST_LEN)}
+        self._started = time.time()
+        self._ids_cache = []
+        self._ids_at = 0.0
+        self._thread = threading.Thread(target=self._run, daemon=True, name="basalt-state")
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        with self._cv:
+            self._cv.notify_all()
+        self._thread.join(timeout=3)
+
+    # ---- the state frame ----
+
+    def _run(self):
+        due = 0.0
+        while not self._stop.is_set():
+            now = time.monotonic()
+            if now < due:
+                self._stop.wait(min(0.5, due - now))
+                continue
+            due = now + STATE_INTERVAL_S
+            try:
+                frame = self.build_frame()
+                packed = json.dumps(frame, separators=(",", ":"))
+            except Exception as e:      # a bad frame is skipped, the stream keeps the last good one
+                sys_stderr("bline_basalt: state build failed: %s" % type(e).__name__)
+                continue
+            if packed != self._packed:
+                with self._cv:
+                    self._frame = frame
+                    self._packed = packed
+                    self._version += 1
+                    self._cv.notify_all()
+
+    def _metrics_of(self, b):
+        m = b.metrics
+        return m if isinstance(m, dict) else {}
+
+    def build_frame(self):
+        pool = self.pool
+        backends = pool.backends
+        up = [b for b in backends if b.up]
+        waking = [b for b in backends if b.state == "waking"]
+        unloading = [b for b in backends if b.state == "unloading"]
+        sleeping = [b for b in backends if b.state == "sleeping"]
+        down = [b for b in backends if not b.up and b.state not in ("sleeping", "waking", "unloading")]
+
+        # rates: decode across the up copies, prefill from the counter-derived ext rates
+        tps = None
+        prefill = None
+        if self.tracker is not None and up:
+            tps = round(self.tracker.total_decode_tps(), 1) or None
+            pre = [ _num(self.tracker.ext_rates(b.name).get("prefill_tps")) for b in up ]
+            pre = [p for p in pre if p is not None and p > 0]
+            prefill = round(max(pre), 1) if pre else None
+
+        running = waiting_m = 0
+        kv_used = kv_cap = slots_total = None
+        prompt_total = gen_total = None
+        for b in up:
+            m = self._metrics_of(b)
+            running += _as_int(m.get("vllm:num_requests_running")) or 0
+            waiting_m += _as_int(m.get("vllm:num_requests_waiting")) or 0
+            u = _as_int(m.get("xenithium:kv_used_tokens"))
+            c = _as_int(m.get("xenithium:kv_pool_tokens"))
+            s = _as_int(m.get("xenithium:request_slots"))
+            if u is not None:
+                kv_used = (kv_used or 0) + u
+            if c is not None:
+                kv_cap = (kv_cap or 0) + c
+            if s is not None:
+                slots_total = (slots_total or 0) + s
+            p = _as_int(m.get("vllm:prompt_tokens_total"))
+            g = _as_int(m.get("vllm:generation_tokens_total"))
+            if p is not None:
+                prompt_total = (prompt_total or 0) + p
+            if g is not None:
+                gen_total = (gen_total or 0) + g
+        if slots_total is None:
+            slots_total = (getattr(pool, "max_inflight", 1) or 1) * max(1, len(up))
+
+        # live state, Basalt's LIVE_ORDER vocabulary
+        if waking or unloading:
+            state = "loading"
+        elif up:
+            if running > 0 or (tps or 0) > 0:
+                state = "generating"
+            elif waiting_m > 0 or pool.waiting > 0 or (prefill or 0) > 0:
+                state = "reading"
+            else:
+                state = "idle"
+        elif sleeping:
+            state = "asleep"
+        elif down:
+            state = "unloaded"
+        else:
+            state = "unloaded"
+
+        # history ring
+        with self._cv:
+            hist = {"tok_s": list(self._hist["tok_s"]), "prefill_tok_s_mean": list(self._hist["prefill_tok_s_mean"])}
+        self._hist["tok_s"].append(tps if tps is not None else 0.0)
+        self._hist["prefill_tok_s_mean"].append(prefill if prefill is not None else 0.0)
+
+        ids = self._model_ids()
+        loaded_any = bool(up)
+        asleep_all = bool(sleeping) and not up
+        models = []
+        for mid in ids:
+            if loaded_any:
+                status = {"value": "loaded", "error": None}
+                asleep = False
+            elif waking:
+                status = {"value": "loading", "error": None}
+                asleep = False
+            elif asleep_all:
+                # parked: the load button wakes it (Basalt's "asleep" semantics fit B-Line's sleep)
+                status = {"value": "loaded", "error": None}
+                asleep = True
+            elif down:
+                status = {"value": "failed", "error": (down[0].last_error or "down")[:200]}
+                asleep = False
+            else:
+                status = {"value": "unloaded", "error": None}
+                asleep = False
+            models.append({
+                "id": mid,
+                "status": status,
+                "asleep": asleep,
+                "parked_mib": None,
+                "context_length": None,
+                "architecture": {"input_modalities": ["text"]},
+                "basalt": {"gpu_ids": [], "kv": {"used_tokens": kv_used, "capacity_tokens": kv_cap},
+                           "slots": {"total": slots_total, "active": sum(b.inflight for b in up)},
+                           "gpus": len(up), "video": None},
+                "running": running if loaded_any else 0,
+                "queued": (waiting_m + pool.waiting) if loaded_any else 0,
+                "parent": None,
+            })
+
+        frame = {
+            "engine": {"model": (ids[0] if ids else (getattr(getattr(pool, "lifecycle", None), "served_model", None) or "")),
+                       "max_context": None},
+            "live": {
+                "state": state,
+                "tok_s": tps,
+                "prompt_tokens": prompt_total,
+                "generated": gen_total,
+                "elapsed_s": None,
+                "phase": None,
+                "prefill_tok_s_mean": prefill,
+                "load": ({"percent": 0, "kind": "wake"} if state == "loading" else None),
+                "queued": pool.waiting,
+                "slots": {"total": slots_total,
+                          "active": sum(b.inflight for b in up),
+                          "queue_depth": pool.waiting},
+                "queue": [],
+                "kv": {"used_tokens": kv_used, "capacity_tokens": kv_cap},
+                "preempted": None,
+            },
+            "requests": [],
+            "best": {},
+            "models": models,
+            "hardware": self._hardware(),
+            "hardware_static": self._hardware_static(),
+            "history": hist,
+            "replicas": [{"gpu": (b.url), "model": (ids[0] if ids else "")} for b in up],
+            "build": {"version": "b-line", "commit": None},
+            "totals": {},
+            "started": int(self._started),
+            "experts_map": None,
+            "gaps": None,
+            "conversation": {},
+            "startup": None,
+            "swap": None,
+            "config_restart": False,
+        }
+        return frame
+
+    def _model_ids(self):
+        life = getattr(self.pool, "lifecycle", None)
+        ids = []
+        body = getattr(life, "_models_body", None) if life is not None else None
+        if body:
+            try:
+                data = json.loads(body.decode("utf-8")).get("data") or []
+                ids = [d.get("id") for d in data if isinstance(d, dict) and d.get("id")]
+            except (ValueError, AttributeError, UnicodeDecodeError):
+                ids = []
+        if not ids:
+            ids = self._ids_from_engine()
+        if not ids and life is not None:
+            sm = getattr(life, "served_model", None)
+            if sm:
+                ids = [sm]
+        return ids
+
+    def _ids_from_engine(self):
+        """The served model ids straight from a copy's /v1/models, cached 30 s (a miss included, so
+        a copy that does not answer is not re-hit every second). No key is sent: the engine's own
+        /v1/models is what the router caches for its lazy-start answers too."""
+        now = time.monotonic()
+        if now - self._ids_at < 30.0:
+            return list(self._ids_cache)
+        self._ids_at = now
+        self._ids_cache = []
+        up = [b for b in self.pool.backends if b.up]
+        if not up:
+            return self._ids_cache
+        b = up[0]
+        try:
+            c = http.client.HTTPConnection(b.host, b.port, timeout=1.5)
+            c.request("GET", "/v1/models")
+            r = c.getresponse()
+            raw = r.read()
+            c.close()
+            if r.status == 200:
+                data = json.loads(raw.decode("utf-8")).get("data") or []
+                self._ids_cache = [d.get("id") for d in data if isinstance(d, dict) and d.get("id")]
+        except Exception:
+            pass
+        return list(self._ids_cache)
+
+    def _hardware(self):
+        # the per-GPU history panel (Phase 2) needs more than one reading; for now the tab shows
+        # its "no readings" empty state rather than a half-built frame.
+        return {}
+
+    def _hardware_static(self):
+        gpus = []
+        sysfs = getattr(self.args, "sysfs", "/sys") or ""
+        if sysfs and self.ui is not None:
+            try:
+                for g in self.ui.read_gpu_hwmon(sysfs, skip_suspended=True):
+                    card = _as_int(g.get("card"))
+                    gpus.append({"name": "Intel Arc (card %s)" % (g.get("card") or "?"),
+                                 "bus": g.get("bdf") or "",
+                                 "index": card if card is not None else len(gpus)})
+            except Exception:
+                pass
+        cpu = ""
+        try:
+            with open(os.path.join(getattr(self.args, "procfs", "/proc") or "/proc", "cpuinfo"),
+                      "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("model name"):
+                        cpu = line.split(":", 1)[1].strip()
+                        break
+        except OSError:
+            pass
+        return {"gpus": gpus, "cpu_name": cpu}
+
+    # ---- SSE ----
+
+    def _wait_version(self, last, timeout):
+        """Waits until the frame version moves past `last`; returns it, or None on timeout."""
+        end = time.monotonic() + timeout
+        with self._cv:
+            while self._version == last and not self._stop.is_set():
+                left = end - time.monotonic()
+                if left <= 0:
+                    return None
+                self._cv.wait(min(left, 1.0))
+            if self._version != last:
+                return self._version
+            return None
+
+    def _stream_sse(self, h, t0, pack):
+        """The shared SSE loop: one frame now, then each change, heartbeats when idle."""
+        if not self._clients.acquire(blocking=False):
+            h._err(503, "too many open streams", "server_error")
+            return h._log(503, None, t0)
+        try:
+            h.send_response(200)
+            for k, v in SECURITY_HEADERS.items():
+                h.send_header(k, v)
+            h.send_header("Content-Type", "text/event-stream")
+            h.send_header("Connection", "close")
+            h.end_headers()
+            h.close_connection = True
+            last = -1
+            while not self._stop.is_set():
+                v = self._wait_version(last, HEARTBEAT_S)
+                if v is None:
+                    h.wfile.write(b": heartbeat\n\n")
+                    continue
+                data = pack()
+                if data is None:
+                    continue
+                h.wfile.write(b"event: state\ndata: " + data + b"\n\n")
+                last = v
+        except (OSError, ValueError):
+            pass                     # the client went away
+        finally:
+            self._clients.release()
+
+    def _pack_state(self):
+        with self._cv:
+            frame = self._frame
+        if frame is None:
+            return None
+        return json.dumps(frame).encode()
+
+    # ---- routing ----
+
+    def owns(self, path, command):
+        if command in ("GET", "HEAD"):
+            if path in _PAGE_PATHS or path.startswith("/api/") \
+                    or path.startswith("/web/") or path.startswith("/fonts/"):
+                return True
+        if command == "POST" and path in _CONTROL_PATHS:
+            return True
+        return False
+
+    def dispatch(self, h, path, n, keep_close, t0):
+        if path.startswith("/web/") or path.startswith("/fonts/"):
+            return self._serve_asset(h, path, t0)
+        if path in _PAGE_PATHS and h.command in ("GET", "HEAD"):
+            return self._serve_index(h, t0)
+        if h.command == "POST" and path in _CONTROL_PATHS:
+            return self._control(h, path, n, keep_close, t0)
+        if not h._authorized():
+            h._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+            return h._log(401, None, t0)
+        if path == "/api/state/stream":
+            return self._stream_state(h, t0)
+        if path == "/api/health" or path == "/api/ping":
+            up = any(b.up for b in self.pool.backends)
+            h._send(200 if up else 503, {"status": "ok" if up else "no healthy copy"},
+                    extra=dict(SECURITY_HEADERS))
+            return h._log(200 if up else 503, None, t0)
+        if path == "/api/monitor":
+            h._send(200, {"requests": [], "capacity": 0, "in_flight": 0}, extra=dict(SECURITY_HEADERS))
+            return h._log(200, None, t0)
+        if path == "/api/monitor/clear":
+            h._send(200, {"cleared": True}, extra=dict(SECURITY_HEADERS))
+            return h._log(200, None, t0)
+        if path == "/api/logs":
+            h._send(200, {"lines": [], "next": 0, "instance_id": None, "reset": False, "dropped": 0},
+                    extra=dict(SECURITY_HEADERS))
+            return h._log(200, None, t0)
+        if path == "/api/logs/stream":
+            return self._stream_logs(h, t0)
+        # Phase 2/3 endpoints (config, docs, salty, pricing) answer a clean "not available" so the
+        # frontend shows its own empty/error states instead of hanging on a missing route.
+        h._err(404, "not available in this build", "NotFoundError")
+        return h._log(404, None, t0)
+
+    def _stream_state(self, h, t0):
+        self._stream_sse(h, t0, self._pack_state)
+        return h._log(200, None, t0)
+
+    def _stream_logs(self, h, t0):
+        # heartbeat-only for now: the log tail lands in Phase 2 (a tail of the router's stderr)
+        if not self._clients.acquire(blocking=False):
+            h._err(503, "too many open streams", "server_error")
+            return h._log(503, None, t0)
+        try:
+            h.send_response(200)
+            for k, v in SECURITY_HEADERS.items():
+                h.send_header(k, v)
+            h.send_header("Content-Type", "text/event-stream")
+            h.send_header("Connection", "close")
+            h.end_headers()
+            h.close_connection = True
+            while not self._stop.is_set():
+                h.wfile.write(b": heartbeat\n\n")
+                if self._stop.wait(HEARTBEAT_S):
+                    break
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._clients.release()
+        return h._log(200, None, t0)
+
+    def _serve_index(self, h, t0):
+        try:
+            with open(os.path.join(UI_DIR, "index.html"), "rb") as f:
+                raw = f.read()
+        except OSError:
+            h._err(404, "the Basalt UI is not installed at scripts/ui-basalt", "NotFoundError")
+            return h._log(404, None, t0)
+        h._send(200, raw=raw, ctype="text/html; charset=utf-8", extra=dict(SECURITY_HEADERS))
+        return h._log(200, None, t0)
+
+    def _serve_asset(self, h, path, t0):
+        # directory-based asset server: the name is resolved inside UI_DIR only (no traversal),
+        # the extension must be on the whitelist, O_NOFOLLOW where the platform has it.
+        rel = path[len("/web/"):] if path.startswith("/web/") else path[len("/fonts/"):]
+        if not rel or ".." in rel.split("/") or "\\" in rel:
+            h._err(404, "not found", "NotFoundError")
+            return h._log(404, None, t0)
+        root = os.path.join(UI_DIR, "fonts") if path.startswith("/fonts/") else UI_DIR
+        full = os.path.join(root, rel)
+        ext = os.path.splitext(full)[1].lower()
+        ctype = ASSET_TYPES.get(ext)
+        if ctype is None or os.path.commonpath([os.path.realpath(root), os.path.realpath(full)]) != os.path.realpath(root):
+            h._err(404, "not found", "NotFoundError")
+            return h._log(404, None, t0)
+        try:
+            with open(full, "rb") as f:
+                raw = f.read()
+        except OSError:
+            h._err(404, "not found", "NotFoundError")
+            return h._log(404, None, t0)
+        h._send(200, raw=raw, ctype=ctype, extra=dict(SECURITY_HEADERS))
+        return h._log(200, None, t0)
+
+    def _control(self, h, path, n, keep_close, t0):
+        # the body is read only after the key check and capped small; {model: id} is accepted and
+        # ignored (B-Line's copies are named, not modelled - one copy serves the served model).
+        if not h._authorized():
+            h._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+            return h._log(401, None, t0)
+        if n > 4096:
+            h._err(400, "send a small JSON body ({\"model\": ...} is fine)", "invalid_request_error")
+            return h._log(400, None, t0)
+        if n > 0:
+            raw = h.rfile.read(n)
+            if len(raw) != n:
+                h.close_connection = True
+                return h._log("client-gone", None, t0)
+            try:
+                json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                h._err(400, "invalid JSON body", "invalid_request_error")
+                return h._log(400, None, t0)
+        # an empty body is fine too: {model: id} is only Basalt's way of naming the model
+        h.close_connection = keep_close
+        life = getattr(self.pool, "lifecycle", None)
+        life_on = life is not None and life.enabled
+        if path in ("/v1/load", "/wake"):
+            if not life_on:
+                h._send(200, {"status": "ready"}, extra=dict(SECURITY_HEADERS))
+                return h._log(200, None, t0)
+            threading.Thread(target=self._wake_bg, daemon=True, name="basalt-wake").start()
+            h._send(202, {"status": "waking"}, extra=dict(SECURITY_HEADERS))
+            return h._log(202, None, t0)
+        # /v1/unload and /sleep: park the copy (Basalt's unload/sleep both mean "not on the GPU")
+        if not life_on:
+            h._send(200, {"unloaded": {}}, extra=dict(SECURITY_HEADERS))
+            return h._log(200, None, t0)
+        res = self.pool.sleep_all(reason="manual")
+        h._send(200, {"unloaded": res}, extra=dict(SECURITY_HEADERS))
+        return h._log(200, None, t0)
+
+    def _wake_bg(self):
+        try:
+            self.pool.wake_any()
+        except Exception:
+            pass                     # the state frame reports the outcome (waking -> ready/failed)
+
+
+def sys_stderr(msg):
+    sys.stderr.write("bline_basalt: %s\n" % msg)
+    sys.stderr.flush()

@@ -171,8 +171,9 @@ sets a <code>0.5 GiB</code> margin and an idle keep-alive, and drops to low-RAM 
   (chat streaming, monitors, controls).
 - **B50 tuning** — implemented and host-side verified (syntax, budget arithmetic, isolated
   behavior tests); 🔬 GPU-side numbers await measurement on a real Arc Pro B50.
-- **This repository** — the project README and workspace documentation. The code itself lives in
-  the B-Line checkout (adapter + tuning changes) and the unmodified Basalt upstream.
+- **This repository** — the full stack: a snapshot of [B-Line](https://github.com/nxtlvlyt/b-line)
+  v1.5.12 (Apache-2.0, upstream `8ae57c1`) with the Basalt console adapter and the B50 tuning on
+  top. The console frontend is a verbatim copy of [Basalt](https://github.com/jesdga95/basalt).
 
 ---
 
