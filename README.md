@@ -13,6 +13,7 @@
   <a href="https://github.com/Niluthon/xenithium"><img src="https://img.shields.io/badge/built%20on-Xenithium-64748b?style=flat-square" alt="Built on Xenithium"></a>
   <img src="https://img.shields.io/badge/GPU-Intel%20Arc%20Pro%20B50-0071c5?style=flat-square&logo=intel&logoColor=white" alt="Intel Arc Pro B50">
   <img src="https://img.shields.io/badge/model-Qwen4--35B--A3B%20int4-f59e0b?style=flat-square" alt="Qwen4-35B-A3B int4">
+  <img src="https://img.shields.io/badge/platform-Linux%20%2F%20WSL2-fab008?style=flat-square&logo=linux&logoColor=white" alt="Linux / WSL2 only">
 </p>
 
 <p align="center">
@@ -41,6 +42,10 @@ The goal is **not a reskin**. B-Line's own dashboard is gone; instead, **Basalt'
 *and* functions — is served verbatim** by a small Python adapter on top of B-Line's backend. You
 keep B-Line's engine performance and Intel Arc support, and get the console Basalt was built to
 provide, in front of it.
+
+> **Linux only.** This stack targets native Linux or WSL2 — the engine (SYCL/XMX), the router and
+> every script are POSIX. There is no Windows build; the "Windows" tips in the docs are all about
+> WSL2, which is Linux.
 
 ---
 
@@ -191,6 +196,8 @@ sets a <code>0.5 GiB</code> margin and an idle keep-alive, and drops to low-RAM 
   (chat streaming, monitors, controls).
 - **B50 tuning** — implemented and host-side verified (syntax, budget arithmetic, isolated
   behavior tests); 🔬 GPU-side numbers await measurement on a real Arc Pro B50.
+- **Platform** — Linux/WSL2 only, by construction: CI runs on `ubuntu-latest`, all scripts are
+  POSIX, no Windows-specific file exists in this repository.
 - **This repository** — the full stack: a snapshot of [B-Line](https://github.com/nxtlvlyt/b-line)
   v1.5.12 (Apache-2.0, upstream `8ae57c1`) with the Basalt console adapter and the B50 tuning on
   top. The console frontend is a verbatim copy of [Basalt](https://github.com/jesdga95/basalt).
