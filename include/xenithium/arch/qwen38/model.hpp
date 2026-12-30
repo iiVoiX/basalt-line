@@ -1443,7 +1443,7 @@ class Model {
   // The expert-map deltas: the server thread only sets stat_req_ (it must not touch the device queues); the step
   // thread's stats_tick turns the card's counters into the deltas, which the server reads under the mutex.
   mutable std::mutex stat_mtx_;
-  std::atomic<bool> stat_req_{false};
+  mutable std::atomic<bool> stat_req_{false};
   std::vector<uint32_t> stat_seen_;  // the baseline the deltas count from (step thread only)
   std::vector<uint32_t> stat_delta_;  // the deltas as last refreshed (the mutex guards them)
   void stats_tick();
