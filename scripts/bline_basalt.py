@@ -30,6 +30,7 @@ import http.client
 import importlib.util
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -86,6 +87,60 @@ def _as_int(v):
         return None
 
 
+def _first_int(path):
+    """The first integer in a small sysfs file, or None (missing, unreadable, not a number)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return int(f.read(32).strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _pcie_gen_of(path):
+    """The PCIe generation from a sysfs link-speed file ("8.0 GT/s" -> 3), or None."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            gt = float(f.read(32).split("GT/s")[0].strip())
+    except (OSError, ValueError):
+        return None
+    for limit, gen in ((2.5, 1), (5.0, 2), (8.0, 3), (16.0, 4), (32.0, 5), (64.0, 6)):
+        if abs(gt - limit) < 0.1:
+            return gen
+    return None
+
+
+# a partition name in /proc/diskstats: counted by its whole device (sda1, nvme0n1p1, mmcblk0p2), skipped
+_DISK_PART_RE = re.compile(r"^(?:sd|vd|xvd)[a-z]+\d+$|^(?:nvme\d+n\d+|mmcblk\d+)p\d+$")
+
+# PCI device ID -> marketing name, mirroring bline_models_lib.CARD_TABLE (and its Panther Lake iGPU row);
+# the hardware tab reads the card's sysfs "device" file and maps it here.
+_GPU_NAMES = {
+    "e223": "Intel Arc Pro B70",
+    "e222": "Intel Arc Pro B65",
+    "e211": "Intel Arc Pro B60",
+    "e212": "Intel Arc Pro B50",
+    "e20b": "Intel Arc B580",
+    "e20c": "Intel Arc B570",
+}
+_PTL_IGPU_PCIS = frozenset(("b080", "b081", "b082", "b083", "b084", "b085", "b086", "b087",
+                            "b08f", "b090", "b0a0", "b0b0"))
+
+
+def _gpu_pci_name(sysfs, card):
+    """The marketing name from a card's PCI device ID (sysfs class/drm/cardN/device/device), or None."""
+    try:
+        with open(os.path.join(sysfs, "class", "drm", "card%s" % card, "device", "device"),
+                  "r", encoding="utf-8", errors="replace") as f:
+            pci = f.read().strip().lower().removeprefix("0x")
+    except (OSError, ValueError):
+        return None
+    if pci in _GPU_NAMES:
+        return _GPU_NAMES[pci]
+    if pci in _PTL_IGPU_PCIS:
+        return "Intel Arc B390 iGPU (Panther Lake)"
+    return None
+
+
 def _load_sibling(filename):
     """Import a sibling module from this file's directory (an optional feature module), or None."""
     try:
@@ -122,6 +177,13 @@ class BasaltConsole:
         self._clients = threading.BoundedSemaphore(SSE_CLIENTS)
         self._hist = {"tok_s": collections.deque(maxlen=HIST_LEN),
                       "prefill_tok_s_mean": collections.deque(maxlen=HIST_LEN)}
+        # hardware tab: the live per-GPU reader (bline_ui_lib.GpuLive, the Metrics tab's reader) plus
+        # the per-card history rings, the disk ring and the /proc delta baselines (cpu %, disk MB/s)
+        self._gpu_live = None
+        self._hw_hist = {}      # card -> {"util"/"power"/"temp": deque(maxlen=HIST_LEN)}
+        self._disk_hist = collections.deque(maxlen=HIST_LEN)
+        self._prev_cpu = None   # (monotonic, total jiffies, idle jiffies)
+        self._prev_disk = None  # (monotonic, sectors read)
         self._started = time.time()
         self._ids_cache = []
         self._ids_at = 0.0
@@ -419,6 +481,7 @@ class BasaltConsole:
             "swap": None,
             "config_restart": False,
         }
+        hist["gpus"] = self._gpu_history()   # _hardware() above appended this tick's samples to the rings
         return frame
 
     def _served_fallback(self):
@@ -479,9 +542,169 @@ class BasaltConsole:
         return list(self._ids_cache)
 
     def _hardware(self):
-        # the per-GPU history panel (Phase 2) needs more than one reading; for now the tab shows
-        # its "no readings" empty state rather than a half-built frame.
-        return {}
+        """Live readings for the hardware tab: per-GPU util/power/temp/VRAM/clock from GpuLive (the
+        Metrics tab's reader, its own counter state) plus the host counters (CPU %, RAM, disk MB/s).
+        Every field the UI cannot get on this machine is left out - it renders its own "-". The
+        per-card rings and the disk ring are appended here and shipped as history["gpus"]."""
+        hw = {}
+        now = time.monotonic()
+        sysfs = getattr(self.args, "sysfs", "/sys") or ""
+        procfs = getattr(self.args, "procfs", "/proc") or ""
+
+        # ---- per-GPU ----
+        gpus = []
+        if sysfs and self.ui is not None:
+            try:
+                if self._gpu_live is None:
+                    self._gpu_live = self.ui.GpuLive(sysfs, procfs or "/proc")
+                info, live = self._gpu_live.read(now, max_gap_s=10.0)
+                for inf, lv in zip(info, live):
+                    idx = _as_int(inf.get("card"))
+                    if idx is None:
+                        continue
+                    util = lv.get("busy_pct")
+                    power = lv.get("power_w")
+                    temp = lv.get("temp_c")
+                    ring = self._hw_hist.get(idx)
+                    if ring is None:
+                        ring = {"util": collections.deque(maxlen=HIST_LEN),
+                                "power": collections.deque(maxlen=HIST_LEN),
+                                "temp": collections.deque(maxlen=HIST_LEN)}
+                        self._hw_hist[idx] = ring
+                    for key, val in (("util", util), ("power", power), ("temp", temp)):
+                        if val is not None:
+                            ring[key].append(round(val, 1))
+                    g = {"index": idx}
+                    if util is not None:
+                        g["util"] = round(util, 1)
+                    if power is not None:
+                        g["power"] = round(power, 1)
+                    if inf.get("cap_w") is not None:
+                        g["power_limit"] = inf["cap_w"]
+                    if temp is not None:
+                        g["temp"] = round(temp, 1)
+                    if lv.get("vram_used_gib") is not None:
+                        g["mem_used"] = int(lv["vram_used_gib"] * 1024 ** 3)
+                    if inf.get("vram_total_gib"):
+                        g["mem_total"] = int(inf["vram_total_gib"] * 1024 ** 3)
+                    freq = lv.get("freq_mhz")
+                    if freq:
+                        g["sm_clock"] = freq
+                    dev = os.path.join(sysfs, "class", "drm", "card%d" % idx, "device")
+                    gen = _pcie_gen_of(os.path.join(dev, "current_link_speed"))
+                    if gen is not None:
+                        g["pcie_gen"] = gen
+                    gen = _pcie_gen_of(os.path.join(dev, "max_link_speed"))
+                    if gen is not None:
+                        g["pcie_gen_max"] = gen
+                    width = _first_int(os.path.join(dev, "current_link_width"))
+                    if width:
+                        g["pcie_width"] = width
+                    gpus.append(g)
+            except Exception:
+                pass
+        if gpus:
+            hw["gpus"] = gpus
+
+        # ---- host: CPU %, RAM, disk ----
+        cpu = self._cpu_pct(procfs, now)
+        if cpu is not None:
+            hw["cpu"] = cpu
+        ram = self._ram(procfs)
+        if ram is not None:
+            used, total, cached = ram
+            hw["ram_used"] = used
+            hw["ram_total"] = total
+            if cached > 0:
+                hw["ram_parts"] = {"other": max(0, used - cached), "page_cache": cached}
+        disk = self._disk_read_mb(procfs, now)
+        if disk is not None:
+            hw["disk_read_mb"] = round(disk, 1)
+            hw["disk_hist"] = list(self._disk_hist)
+        return hw
+
+    def _gpu_history(self):
+        """history["gpus"]: one {index, util[], power[], temp[]} entry per card, oldest first."""
+        return [{"index": idx, "util": list(r["util"]), "power": list(r["power"]), "temp": list(r["temp"])}
+                for idx, r in sorted(self._hw_hist.items())]
+
+    def _cpu_pct(self, procfs, now):
+        """Total CPU busy % from the /proc/stat "cpu" line, delta against the previous call."""
+        parts = None
+        try:
+            with open(os.path.join(procfs, "stat"), "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("cpu "):
+                        parts = [int(x) for x in line.split()[1:9]]
+                        break
+        except (OSError, ValueError):
+            return None
+        if parts is None or len(parts) < 8:
+            return None
+        total = sum(parts)
+        idle = parts[3] + parts[4]      # idle + iowait
+        prev = self._prev_cpu
+        self._prev_cpu = (now, total, idle)
+        if prev is None:
+            return None
+        dt = total - prev[1]
+        if dt <= 0:
+            return None
+        busy = max(0.0, min(1.0, 1.0 - (idle - prev[2]) / dt))
+        return round(busy * 100.0, 1)
+
+    def _ram(self, procfs):
+        """(used bytes, total bytes, page-cache bytes) from /proc/meminfo, or None."""
+        vals = {}
+        try:
+            with open(os.path.join(procfs, "meminfo"), "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    key, _, rest = line.partition(":")
+                    if key in ("MemTotal", "MemAvailable", "Cached") and rest.split():
+                        vals[key] = int(rest.split()[0]) * 1024
+        except (OSError, ValueError):
+            return None
+        total = vals.get("MemTotal")
+        if not total:
+            return None
+        avail = vals.get("MemAvailable") or 0
+        used = max(0, total - avail)
+        cached = min(vals.get("Cached", 0), used)
+        return used, total, cached
+
+    def _disk_read_mb(self, procfs, now):
+        """Read throughput in MB/s from the /proc/diskstats sectors-read delta, summed over the whole
+        devices (partitions are counted by their device and skipped). Appends to the disk ring."""
+        sectors = 0
+        found = False
+        try:
+            with open(os.path.join(procfs, "diskstats"), "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 6:
+                        continue
+                    name = parts[2]
+                    if name.startswith(("loop", "ram", "dm-", "sr", "zram", "fd")):
+                        continue
+                    if _DISK_PART_RE.match(name):
+                        continue
+                    sectors += int(parts[5])
+                    found = True
+        except (OSError, ValueError):
+            return None
+        if not found:
+            return None
+        prev = self._prev_disk
+        self._prev_disk = (now, sectors)
+        if prev is None:
+            return None
+        dt = now - prev[0]
+        if dt <= 0:
+            return None
+        mb = (sectors - prev[1]) * 512.0 / dt / 1e6
+        mb = max(0.0, mb)
+        self._disk_hist.append(round(mb, 1))
+        return mb
 
     def _hardware_static(self):
         gpus = []
@@ -490,7 +713,10 @@ class BasaltConsole:
             try:
                 for g in self.ui.read_gpu_hwmon(sysfs, skip_suspended=True):
                     card = _as_int(g.get("card"))
-                    gpus.append({"name": "Intel Arc (card %s)" % (g.get("card") or "?"),
+                    name = None
+                    if card is not None:
+                        name = _gpu_pci_name(sysfs, card)
+                    gpus.append({"name": name or "Intel Arc (card %s)" % (g.get("card") or "?"),
                                  "bus": g.get("bdf") or "",
                                  "index": card if card is not None else len(gpus)})
             except Exception:
