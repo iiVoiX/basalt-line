@@ -1135,7 +1135,7 @@ struct Server::Impl final : core::EventSink {
     if (p.rfind("/v1/messages/", 0) == 0)  // message batches: nothing is stored
       return send_json(c, 404, messages::error_body(404, "Not Found: message batches are not supported (nothing is stored)"), ka);
     if (!get && !head) {
-      if (p == "/health" || p == "/ping" || p == "/v1/models" || p == "/metrics" || p == "/version" ||
+      if (p == "/health" || p == "/ping" || p == "/v1/models" || p == "/metrics" || p == "/experts" || p == "/version" ||
           p.rfind("/v1/models/", 0) == 0)
         return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
       return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
@@ -1167,6 +1167,8 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
+    if (p == "/experts")  // the MoE expert map (the dashboard's expert graph); open like /metrics
+      return send_json(c, 200, experts_body(), ka, head);
     send_error(c, {404, "Not Found", "NotFoundError"}, ka);
   }
 
@@ -1311,6 +1313,30 @@ struct Server::Impl final : core::EventSink {
   std::string models_body() const {
     std::string s = "{\"object\":\"list\",\"data\":[";
     s += model_body();
+    s += "]}";
+    return s;
+  }
+
+  // The MoE expert map (the dashboard's expert graph): the per-(layer, expert) decode lookups since the previous
+  // scrape and whether each expert's weights are resident, as flat arrays indexed layer * experts + expert.
+  // A model that does not count (no MoE, or no counters) says so instead of sending empty arrays.
+  std::string experts_body() const {
+    core::ExpertStats es;
+    if (!engine.expert_stats(es)) return "{\"counting\":false}";
+    std::string s = "{\"counting\":true,\"layers\":";
+    append_int(s, es.layers);
+    s += ",\"experts\":";
+    append_int(s, es.experts);
+    s += ",\"delta\":[";
+    for (size_t i = 0; i < es.delta.size(); ++i) {
+      if (i) s += ",";
+      append_int(s, static_cast<long long>(es.delta[i]));
+    }
+    s += "],\"hot\":[";
+    for (size_t i = 0; i < es.hot.size(); ++i) {
+      if (i) s += ",";
+      s += es.hot[i] ? "1" : "0";
+    }
     s += "]}";
     return s;
   }

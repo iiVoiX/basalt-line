@@ -69,6 +69,7 @@ class StepModelAdapter final : public core::StepModel {
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   int prefill_layers() const override { return m_.config().layers; }
+  bool expert_stats(core::ExpertStats &out) const override { return m_.expert_stats(out); }
   // Four cards: every prompt call while others decode is a whole prefill_chunk call run in parts of whole layers
   // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls.
   // XEN_QWEN38_PF_LONG_PARTS=1 / 0 forces it on / off for any card count (unset: four cards only).

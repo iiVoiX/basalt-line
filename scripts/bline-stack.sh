@@ -123,7 +123,8 @@ start_ui() {
   local pid
   pid="$(daemonize "$UI_LOG" \
     python3 -I scripts/bline-router.py \
-    --listen "$HOST:$UI_PORT" --backend "http://127.0.0.1:$ENGINE_PORT" "${key_args[@]}")"
+    --listen "$HOST:$UI_PORT" --backend "http://127.0.0.1:$ENGINE_PORT" \
+    --served-model "$SERVED_NAME" "${key_args[@]}")"
   echo "$pid" > "$UI_PID"
   wait_for_port "$UI_PORT" "$UI_PID" || return 1
   echo "Basalt console is up: http://$HOST:$UI_PORT"

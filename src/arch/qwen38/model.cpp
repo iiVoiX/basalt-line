@@ -374,9 +374,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     K.msc.logits = static_cast<float *>(dev(R8 * ms_.w[c][0].router.n * 4));
     // One routing record per layer: the step's routing stays readable after it (no extra launch).
     K.msc.route = static_cast<k::MoeRoute *>(dev(sizeof(k::MoeRoute) * static_cast<size_t>(L)));
-    if (c == 0 && (!opt.rank_file.empty() || opt.exchange)) {  // the decode reads per (layer, expert), card 0 (both route alike)
+    if (c == 0 && cfg_.experts > 0) {  // the decode reads per (layer, expert), card 0 (both route alike); always on for MoE: /experts reads them too
       hits_ = static_cast<uint32_t *>(dev(static_cast<size_t>(L) * cfg_.experts * 4));
       hits_seen_.assign(static_cast<size_t>(L) * cfg_.experts, 0u);
+      stat_seen_.assign(static_cast<size_t>(L) * cfg_.experts, 0u);
     }
     K.msc.h = static_cast<bf16 *>(dev(k::moe_h_elems(msh) * 2));
     K.msc.partial = static_cast<float *>(dev(k::moe_partial_elems(msh) * 4));
@@ -1197,8 +1198,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);
     if (!rec_->ok()) {
       std::fprintf(stderr, "qwen38: hot-expert ranking %s: %s; not recorded this run\n", opt.rank_file.c_str(), rec_->status().c_str());
-      rec_.reset();
-      hits_ = nullptr;  // (stays allocated, never read: the graphs are recorded after this, without it)
+      rec_.reset();  // the counters stay: the graphs recorded after this keep counting for /experts
     } else if (rec_->loaded() && !so.rank) {
       so.rank = &rec_->scores();
     }
@@ -2299,6 +2299,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   t_.prep = std::chrono::duration<double, std::milli>(t1 - t0).count();
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
+  stats_tick();  // the expert-map deltas the server asked for (same between-steps spot; costs nothing when unasked)
   if (cpu_on_ && !cpu_timeout_seen_)  // a card gave up waiting for the pool (two host words per step)
     for (int c = 0; c < nc_; ++c)
       if (__atomic_load_n(&cpu_link_[c].mail->timeouts, __ATOMIC_RELAXED) != 0u && !cpu_timeout_seen_) {
@@ -3688,6 +3689,38 @@ void Model::take_hits(bool keep) {
     rec_->add_counts(delta);
   }
   hits_seen_ = std::move(now);
+}
+
+// The expert-map deltas: the server thread only sets the flag (it must not touch the device queues); this turns
+// the card's counters into the deltas the snapshot hands out - one refresh per ask, between steps like take_hits.
+void Model::stats_tick() {
+  if (!hits_ || !stat_req_.exchange(false, std::memory_order_acquire)) return;
+  const size_t n = hits_seen_.size();
+  std::vector<uint32_t> now(n);
+  fab_.compute(0).memcpy(now.data(), hits_, n * 4).wait();  // in order behind the steps already submitted
+  std::vector<uint32_t> delta(n);
+  for (size_t i = 0; i < n; ++i) delta[i] = now[i] - stat_seen_[i];  // uint32 wrap-safe, its own baseline (ranking/exchange keep theirs)
+  stat_seen_ = std::move(now);
+  std::lock_guard<std::mutex> lk(stat_mtx_);
+  stat_delta_ = std::move(delta);
+}
+
+bool Model::expert_stats(core::ExpertStats &out) const {
+  if (!hits_) return false;  // no counters: not a counted MoE load
+  std::vector<uint32_t> delta;
+  {
+    std::lock_guard<std::mutex> lk(stat_mtx_);
+    delta = stat_delta_;
+  }
+  out.layers = cfg_.layers;
+  out.experts = cfg_.experts;
+  out.delta = std::move(delta);
+  out.hot.assign(static_cast<size_t>(cfg_.layers) * cfg_.experts, false);
+  for (int l = 0; l < cfg_.layers; ++l)
+    for (int e = 0; e < cfg_.experts; ++e)
+      out.hot[static_cast<size_t>(l) * cfg_.experts + e] = expert_hot(l, e);  // host-side is_hot_: safe off the step thread
+  stat_req_.store(true, std::memory_order_release);  // the next step refreshes the deltas (this poll hands out the last ones)
+  return true;
 }
 
 void Model::set_learning(bool on) {

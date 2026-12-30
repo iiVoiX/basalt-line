@@ -26,9 +26,11 @@
 #include "xenithium/arch/qwen38/pf_exact.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -881,6 +883,9 @@ class Model {
   void route_ids(int rows, std::vector<int32_t> &ids);
   // Is expert (layer, e) in VRAM on its owner card?
   bool expert_hot(int layer, int expert) const;
+  // The expert-map snapshot for the engine's /experts: the per-(layer, expert) decode lookups since the
+  // previous snapshot and the host-side hot flags. False when the load has no counters (not a counted MoE).
+  bool expert_stats(core::ExpertStats &out) const;
   // ModelOptions::rank_file: the recorded ranking (null without one), learning on / off (off: the decode steps still
   // count on the cards, and the counts are dropped when learning resumes: the server's warm-up), and a save now (the
   // counts since the last one folded in; between steps).
@@ -1435,6 +1440,13 @@ class Model {
   std::vector<uint32_t> hits_seen_;
   bool learn_ = true;
   void take_hits(bool keep);
+  // The expert-map deltas: the server thread only sets stat_req_ (it must not touch the device queues); the step
+  // thread's stats_tick turns the card's counters into the deltas, which the server reads under the mutex.
+  mutable std::mutex stat_mtx_;
+  std::atomic<bool> stat_req_{false};
+  std::vector<uint32_t> stat_seen_;  // the baseline the deltas count from (step thread only)
+  std::vector<uint32_t> stat_delta_;  // the deltas as last refreshed (the mutex guards them)
+  void stats_tick();
   int graphs_n_ = 0;
   double graphs_ms_ = 0;
   int32_t seg_words_[kernels::kMaxSegs * kernels::kSegRec] = {};  // this step's segment records (host build)

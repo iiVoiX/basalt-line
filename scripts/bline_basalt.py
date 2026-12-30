@@ -21,8 +21,9 @@
 # The state frame follows Basalt's serve/service_status.py + router_status.py contract closely
 # enough for scripts/ui-basalt to render: engine, live, models[], history, hardware, best, totals,
 # replicas. Fields Basalt fills from engine internals that B-Line does not have (the slot table,
-# per-request transcripts, expert maps, KV spill) stay null/empty; the frontend renders those as
-# "-", which is honest rather than wrong.
+# per-request transcripts, KV spill) stay null/empty; the frontend renders those as
+# "-", which is honest rather than wrong. The MoE expert map is filled: an up copy's open /experts
+# endpoint is polled and aggregated onto the UI's cell grid (see _experts_map).
 
 import collections
 import http.client
@@ -124,6 +125,7 @@ class BasaltConsole:
         self._started = time.time()
         self._ids_cache = []
         self._ids_at = 0.0
+        self._exp = {}   # the expert-map state: the last /experts answer, the per-cell rate EMA, the last map
         # optional feature modules: a module that fails to load or init is skipped (the console
         # keeps serving state, assets and the control endpoints); order matters - state probes monitor
         self.monitor = None
@@ -184,6 +186,91 @@ class BasaltConsole:
     def _metrics_of(self, b):
         m = b.metrics
         return m if isinstance(m, dict) else {}
+
+    EXP_CELLS_MAX = 576    # the UI's full-block cell count (MAP_CELLS in app.js); bigger maps aggregate onto this many
+    EXP_STALE_S = 10.0     # a cached /experts answer older than this is dropped (its rates would be phantom)
+    EXP_RATE_A = 0.5       # the EMA weight of the newest per-second rate
+
+    def _experts_poll(self, b):
+        """One copy's /experts (open like /metrics): {"counting":true,"layers":L,"experts":E,
+        "delta":[L*E],"hot":[L*E]}, or None when the copy does not answer or does not count."""
+        try:
+            u = urllib.parse.urlsplit(b.url)
+            c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=0.4)
+            try:
+                c.request("GET", "/experts")
+                r = c.getresponse()
+                body = r.read(1 << 20)
+            finally:
+                c.close()
+            if r.status != 200:
+                return None
+            d = json.loads(body)
+            return d if isinstance(d, dict) and d.get("counting") else None
+        except Exception:
+            return None
+
+    def _experts_map(self, up):
+        """The MoE expert map for the frame. Poll the up copies' /experts, aggregate the per-(layer, expert)
+        decode deltas onto cells in layer-band order (one cell per pair while there are at most 576 of them,
+        576 proportional slices above), smooth each cell's lookups-per-second with an EMA, and keep the last
+        good answer briefly. Identical delta sums mean no step refreshed the counters (the engine only
+        refreshes between steps): the rates then read 0 instead of replaying the last ones. Returns
+        (experts_map, engine_fields); both empty when no copy counts."""
+        now = time.time()
+        data = None
+        for b in up:
+            data = self._experts_poll(b)
+            if data is not None:
+                break
+        st = self._exp
+        if data is None:
+            if st.get("data") is not None and now - st.get("ts", 0.0) <= self.EXP_STALE_S:
+                return st.get("map"), st.get("engine", {})
+            self._exp = {}
+            return None, {}
+        st["data"] = data
+        st["ts"] = now
+        layers = _as_int(data.get("layers")) or 0
+        experts = _as_int(data.get("experts")) or 0
+        delta = data.get("delta") or []
+        hot = data.get("hot") or []
+        pairs = layers * experts
+        if pairs <= 0 or len(delta) < pairs or len(hot) < pairs:
+            return None, {}
+        n = pairs if pairs <= self.EXP_CELLS_MAX else self.EXP_CELLS_MAX
+        dt = max(0.05, now - st.get("last_ts", now - 1.0))
+        st["last_ts"] = now
+        rates = st.get("rates")
+        rates = list(rates) if isinstance(rates, list) and len(rates) == n else [0.0] * n
+        dsum_total = sum(_as_int(v) or 0 for v in delta[:pairs])
+        idle = st.get("sum") == dsum_total   # no refresh since the last poll: the counters did not move
+        st["sum"] = dsum_total
+        tier = [None] * n
+        recent = [0.0] * n
+        routed = [0.0] * n
+        for i in range(n):
+            lo = i * pairs // n
+            hi = (i + 1) * pairs // n
+            dsum = hsum = 0
+            for j in range(lo, hi):
+                dsum += _as_int(delta[j]) or 0
+                if hot[j] == 1 or hot[j] is True:
+                    hsum += 1
+            if idle:
+                rates[i] = 0.0
+            else:
+                inst = dsum / dt
+                rates[i] = rates[i] + self.EXP_RATE_A * (inst - rates[i])
+            tier[i] = 0 if hsum * 2 >= (hi - lo) else 2   # most of the cell resident: VRAM, else host RAM
+            recent[i] = float(dsum)
+            routed[i] = max(0.0, rates[i])
+        st["rates"] = rates
+        amap = {"total": pairs, "tier": tier, "recent": recent, "routed": routed}
+        engine = {"expert_slots": sum(1 for v in hot[:pairs] if v == 1 or v is True), "expert_total": pairs}
+        st["map"] = amap
+        st["engine"] = engine
+        return amap, engine
 
     def build_frame(self):
         pool = self.pool
@@ -287,9 +374,17 @@ class BasaltConsole:
                 "parent": None,
             })
 
+        # the MoE expert map: polled from an up copy's /experts (open like /metrics); None when the
+        # model does not count (dense, or an engine without expert counters)
+        experts_map, eng_expert = self._experts_map(up)
+
+        engine = {"model": (ids[0] if ids else self._served_fallback()),
+                  "max_context": None}
+        if eng_expert:
+            engine.update(eng_expert)
+
         frame = {
-            "engine": {"model": (ids[0] if ids else (getattr(getattr(pool, "lifecycle", None), "served_model", None) or "")),
-                       "max_context": None},
+            "engine": engine,
             "live": {
                 "state": state,
                 "tok_s": tps,
@@ -313,11 +408,11 @@ class BasaltConsole:
             "hardware": self._hardware(),
             "hardware_static": self._hardware_static(),
             "history": hist,
-            "replicas": [{"gpu": (b.url), "model": (ids[0] if ids else "")} for b in up],
+            "replicas": [{"gpu": (b.url), "model": (ids[0] if ids else self._served_fallback())} for b in up],
             "build": {"version": "b-line", "commit": None},
             "totals": {},
             "started": int(self._started),
-            "experts_map": None,
+            "experts_map": experts_map,
             "gaps": None,
             "conversation": {},
             "startup": None,
@@ -325,6 +420,16 @@ class BasaltConsole:
             "config_restart": False,
         }
         return frame
+
+    def _served_fallback(self):
+        """The served model name without asking anything: the lifecycle object when the router runs
+        with lifecycle flags, else the --served-model flag (the stack script passes it), else the
+        BLINE_SERVED_NAME env var, else "". Never empty when the stack script started the router."""
+        life = getattr(self.pool, "lifecycle", None)
+        sm = getattr(life, "served_model", None) if life is not None else None
+        if not sm:
+            sm = getattr(self.args, "served_model", None) or os.environ.get("BLINE_SERVED_NAME")
+        return sm or ""
 
     def _model_ids(self):
         life = getattr(self.pool, "lifecycle", None)
@@ -338,16 +443,18 @@ class BasaltConsole:
                 ids = []
         if not ids:
             ids = self._ids_from_engine()
-        if not ids and life is not None:
-            sm = getattr(life, "served_model", None)
+        if not ids:
+            sm = self._served_fallback()
             if sm:
                 ids = [sm]
         return ids
 
     def _ids_from_engine(self):
         """The served model ids straight from a copy's /v1/models, cached 30 s (a miss included, so
-        a copy that does not answer is not re-hit every second). No key is sent: the engine's own
-        /v1/models is what the router caches for its lazy-start answers too."""
+        a copy that does not answer is not re-hit every second). The engine gates every /v1/* path
+        behind its API key (server.cpp: `!cfg.api_key.empty() && p.rfind("/v1/", 0) == 0`), so the
+        router's key is sent as a Bearer token; without it a keyed engine answers 401 and the
+        model list stays empty."""
         now = time.monotonic()
         if now - self._ids_at < 30.0:
             return list(self._ids_cache)
@@ -359,7 +466,8 @@ class BasaltConsole:
         b = up[0]
         try:
             c = http.client.HTTPConnection(b.host, b.port, timeout=1.5)
-            c.request("GET", "/v1/models")
+            hdrs = {"Authorization": "Bearer " + self.key} if self.key else None
+            c.request("GET", "/v1/models", headers=hdrs)
             r = c.getresponse()
             raw = r.read()
             c.close()

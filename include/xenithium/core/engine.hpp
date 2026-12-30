@@ -267,6 +267,15 @@ struct ModelInfo {
   bool prompt_logprobs = true;      // the engine can return the prompt's logprobs (echo + logprobs)
 };
 
+// A per-(layer, expert) routing snapshot for the MoE expert map: `delta` and `hot` each hold
+// layers * experts entries, indexed layer * experts + expert.
+struct ExpertStats {
+  int layers = 0;
+  int experts = 0;
+  std::vector<uint32_t> delta;  // decode lookups since the previous snapshot (uint32 wrap-safe counters)
+  std::vector<bool> hot;        // the expert's weights are resident (the host-side hot set)
+};
+
 class Engine {
  public:
   virtual ~Engine() = default;
@@ -282,6 +291,8 @@ class Engine {
   // c809: another engine is about to overwrite the model's sequence state of `slot` (HybridEngine: the drafting engine's session lives on slot 0): forget this engine's cached prefix of
   // that slot (parked live state and snapshots) before returning. Default: nothing cached.
   virtual void drop_slot_cache(int /*slot*/) {}
+  // Fill the per-(layer, expert) routing snapshot (the /experts route). Default: the engine does not count.
+  virtual bool expert_stats(ExpertStats& /*out*/) const { return false; }
 };
 
 }  // namespace xenithium::core

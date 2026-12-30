@@ -230,6 +230,13 @@ class StepModel {
   virtual void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) { (void)slot, (void)tokens, (void)n, (void)next; }
   virtual bool prefill_advance(int layers) { (void)layers; return true; }
   virtual void prefill_abort() {}
+  // The per-(layer, expert) routing snapshot for the expert map (the engine's /experts): layers, experts, the
+  // decode lookups since the previous snapshot, and whether each expert's weights are resident. A model that
+  // does not count leaves it false.
+  virtual bool expert_stats(ExpertStats &out) const {
+    (void)out;
+    return false;
+  }
   // One prefill call for several requests (EngineConfig::prefill_merge). A model whose call
   // can carry several sequences answers prefill_merge_max() > 1; prefill_mergeable(slot, tokens, n) = this slot's
   // call of n rows may share a call (it must be the call the slot would run alone: the model keeps a sequence's rows
@@ -636,6 +643,7 @@ class BatchEngine final : public Engine {
   const ModelInfo &model() const override { return cfg_.model; }
   bool ready() const override { return ready_bits_.load(std::memory_order_acquire) == 0; }
   void drop_slot_cache(int slot) override;  // c809: runs on the loop thread; returns when the slot's cache is gone (a running slot is left alone)
+  bool expert_stats(ExpertStats &out) const override { return m_.expert_stats(out); }
   // Hold ready() false (/health -> 503) across backend startup phases outside warm_up() itself (e.g. bound-bucket
   // graph recording or auto KV-pool sizing).
   void set_warmup_pending(bool pending) {
