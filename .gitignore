@@ -16,6 +16,8 @@ api-key
 __pycache__/
 *.pyc
 /dist/
+# runtime state of scripts/bline-stack.sh (pid files, logs)
+/.stack/
 
 # workspace-only: nested upstream checkouts, the smoke-test stack, local docs
 /b-line/

@@ -9,8 +9,8 @@
 #   GET  api/state/stream   the one state SSE (basalt's frame shape, rebuilt from the pool, the
 #                           MetricsTracker and the per-copy /metrics scrapes)
 #   GET  api/health         alias of the router's /health
-#   GET  api/monitor        the Requests ring (empty until Phase 2; the view renders "none yet")
-#   GET  api/logs, api/logs/stream   the log tail (heartbeat-only SSE for now)
+#   GET  api/monitor        the Requests ring (the live request table, built by the monitor module)
+#   GET  api/logs, api/logs/stream   the log tail (tail + SSE stream, built by the logs module)
 #   POST v1/load, v1/unload, sleep, wake    the top bar's model controls, mapped onto the pool's
 #                           sleep/wake lifecycle (no-op answers when lifecycle management is off)
 #
@@ -26,11 +26,13 @@
 
 import collections
 import http.client
+import importlib.util
 import json
 import os
 import sys
 import threading
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UI_DIR = os.path.join(HERE, "ui-basalt")
@@ -83,6 +85,19 @@ def _as_int(v):
         return None
 
 
+def _load_sibling(filename):
+    """Import a sibling module from this file's directory (an optional feature module), or None."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            os.path.splitext(os.path.basename(filename))[0], os.path.join(HERE, filename))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception as e:
+        sys_stderr("bline_basalt: %s failed to load: %s" % (filename, type(e).__name__))
+        return None
+
+
 class BasaltConsole:
     """The Basalt console adapter: one instance per router, built in make_handler().
 
@@ -109,6 +124,24 @@ class BasaltConsole:
         self._started = time.time()
         self._ids_cache = []
         self._ids_at = 0.0
+        # optional feature modules: a module that fails to load or init is skipped (the console
+        # keeps serving state, assets and the control endpoints); order matters - state probes monitor
+        self.monitor = None
+        self.logs = None
+        self.config = None
+        self.docs = None
+        self.state = None
+        for _attr, _file, _cls in (("monitor", "bline_basalt_monitor.py", "Monitor"),
+                                   ("logs", "bline_basalt_logs.py", "BasaltLogs"),
+                                   ("config", "bline_basalt_config.py", "BasaltConfig"),
+                                   ("docs", "bline_basalt_docs.py", "BasaltDocs"),
+                                   ("state", "bline_basalt_state.py", "StateEnricher")):
+            try:
+                _mod = _load_sibling(_file)
+                if _mod is not None:
+                    setattr(self, _attr, getattr(_mod, _cls)(self, SECURITY_HEADERS))
+            except Exception as e:
+                sys_stderr("bline_basalt: %s unavailable: %s" % (_file, type(e).__name__))
         self._thread = threading.Thread(target=self._run, daemon=True, name="basalt-state")
         self._thread.start()
 
@@ -116,6 +149,11 @@ class BasaltConsole:
         self._stop.set()
         with self._cv:
             self._cv.notify_all()
+        if self.logs is not None:
+            try:
+                self.logs.stop()
+            except Exception:
+                pass
         self._thread.join(timeout=3)
 
     # ---- the state frame ----
@@ -130,6 +168,8 @@ class BasaltConsole:
             due = now + STATE_INTERVAL_S
             try:
                 frame = self.build_frame()
+                if self.state is not None:
+                    self.state.enrich(frame)
                 packed = json.dumps(frame, separators=(",", ":"))
             except Exception as e:      # a bad frame is skipped, the stream keeps the last good one
                 sys_stderr("bline_basalt: state build failed: %s" % type(e).__name__)
@@ -417,7 +457,9 @@ class BasaltConsole:
             if path in _PAGE_PATHS or path.startswith("/api/") \
                     or path.startswith("/web/") or path.startswith("/fonts/"):
                 return True
-        if command == "POST" and path in _CONTROL_PATHS:
+        if command == "POST" and (path in _CONTROL_PATHS or path == "/api/monitor/clear"
+                                  or path in ("/api/pricing", "/api/totals-reset")
+                                  or path.startswith("/api/config/") or path.startswith("/api/salty/")):
             return True
         return False
 
@@ -438,48 +480,45 @@ class BasaltConsole:
             h._send(200 if up else 503, {"status": "ok" if up else "no healthy copy"},
                     extra=dict(SECURITY_HEADERS))
             return h._log(200 if up else 503, None, t0)
-        if path == "/api/monitor":
-            h._send(200, {"requests": [], "capacity": 0, "in_flight": 0}, extra=dict(SECURITY_HEADERS))
-            return h._log(200, None, t0)
-        if path == "/api/monitor/clear":
-            h._send(200, {"cleared": True}, extra=dict(SECURITY_HEADERS))
-            return h._log(200, None, t0)
-        if path == "/api/logs":
-            h._send(200, {"lines": [], "next": 0, "instance_id": None, "reset": False, "dropped": 0},
-                    extra=dict(SECURITY_HEADERS))
-            return h._log(200, None, t0)
-        if path == "/api/logs/stream":
-            return self._stream_logs(h, t0)
-        # Phase 2/3 endpoints (config, docs, salty, pricing) answer a clean "not available" so the
-        # frontend shows its own empty/error states instead of hanging on a missing route.
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(h.path).query)
+        if self.monitor is not None and path in ("/api/monitor", "/api/monitor/clear"):
+            st = self.monitor.handle(h, path, query, b"")
+            if st is not None:
+                return h._log(st, None, t0)
+        if self.logs is not None and path in ("/api/logs", "/api/logs/stream"):
+            st = self.logs.handle(h, path, query, b"")   # the stream variant writes its own SSE headers
+            if st is not None:
+                return h._log(st, None, t0)
+        if self.config is not None and (path.startswith("/api/config/") or path.startswith("/api/salty/")):
+            st, raw = self._read_body(h, n, keep_close, t0, 1048576)
+            if st is not None:
+                return h._log(st, None, t0)
+            body = {}
+            if raw:
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    h._err(400, "invalid JSON body", "invalid_request_error")
+                    return h._log(400, None, t0)
+            st = self.config.handle(h, path, query, body)
+            if st is not None:
+                return h._log(st, None, t0)
+        if self.state is not None and path in ("/api/pricing", "/api/totals-reset"):
+            st, raw = self._read_body(h, n, keep_close, t0, 65536)
+            if st is not None:
+                return h._log(st, None, t0)
+            st = self.state.handle(h, path, query, raw)   # the module JSON-parses the bytes itself
+            if st is not None:
+                return h._log(st, None, t0)
+        if self.docs is not None and path.startswith("/api/docs/"):
+            st = self.docs.handle(h, path, query, b"")
+            if st is not None:
+                return h._log(st, None, t0)
         h._err(404, "not available in this build", "NotFoundError")
         return h._log(404, None, t0)
 
     def _stream_state(self, h, t0):
         self._stream_sse(h, t0, self._pack_state)
-        return h._log(200, None, t0)
-
-    def _stream_logs(self, h, t0):
-        # heartbeat-only for now: the log tail lands in Phase 2 (a tail of the router's stderr)
-        if not self._clients.acquire(blocking=False):
-            h._err(503, "too many open streams", "server_error")
-            return h._log(503, None, t0)
-        try:
-            h.send_response(200)
-            for k, v in SECURITY_HEADERS.items():
-                h.send_header(k, v)
-            h.send_header("Content-Type", "text/event-stream")
-            h.send_header("Connection", "close")
-            h.end_headers()
-            h.close_connection = True
-            while not self._stop.is_set():
-                h.wfile.write(b": heartbeat\n\n")
-                if self._stop.wait(HEARTBEAT_S):
-                    break
-        except (OSError, ValueError):
-            pass
-        finally:
-            self._clients.release()
         return h._log(200, None, t0)
 
     def _serve_index(self, h, t0):
@@ -514,6 +553,22 @@ class BasaltConsole:
             return h._log(404, None, t0)
         h._send(200, raw=raw, ctype=ctype, extra=dict(SECURITY_HEADERS))
         return h._log(200, None, t0)
+
+    def _read_body(self, h, n, keep_close, t0, cap):
+        """Read a capped POST body like _control does. (None, raw) on success; (status, None)
+        when the request was answered (400 too-large / client-gone) and dispatch must stop."""
+        if n > cap:
+            h._err(400, "send a small JSON body", "invalid_request_error")
+            return 400, None
+        if n == 0:
+            h.close_connection = keep_close
+            return None, b""
+        raw = h.rfile.read(n)
+        if len(raw) != n:
+            h.close_connection = True
+            return "client-gone", None
+        h.close_connection = keep_close
+        return None, raw
 
     def _control(self, h, path, n, keep_close, t0):
         # the body is read only after the key check and capped small; {model: id} is accepted and

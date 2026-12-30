@@ -55,6 +55,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -68,6 +69,13 @@ MAX_BODY = int(os.environ.get("XEN_ROUTER_MAX_BODY", str(256 * 1024 * 1024)))
 # of up to 6 MiB each, which is ~32 MiB of base64 inside the JSON, so 4 MiB (the old cap) rejected uploads that
 # /v1/chat/completions accepts. The effective cap is this value, lowered by MAX_BODY when that is capped lower.
 AGENT_TURN_MAX_BODY = 36 * 1024 * 1024
+# Basalt monitor hook: a request body up to MON_PARSE_CAP is parsed whole for the model/stream
+# extraction (the body is already in memory for forwarding, so this is pure CPU); a larger body
+# recovers the two fields by pattern, best effort. The response tail the hook keeps for the record
+# is capped at MON_TAIL_CAP (mirrors the monitor's own RESPONSE_CAP); bytes dropped to stay inside
+# the window are reported to the record as truncated when it finishes.
+MON_PARSE_CAP = 1024 * 1024
+MON_TAIL_CAP = 64 * 1024
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(HERE)   # the repo root: the model picker CLI and its catalog live under <repo>/scripts
@@ -1475,6 +1483,45 @@ def make_handler(pool, key, args, tracker=None):
             ok = True
             released = False
             port = b.url.rsplit(":", 1)[1]
+            # --- Basalt monitor hook: record chat/completion requests while a copy serves them ---
+            mon = None
+            rid = None
+            ft_seen = False
+            tail = []
+            tail_len = 0
+            total_len = 0   # every response byte read; total_len > tail_len means the record is a fragment
+            model = None
+            stream = False
+            try:
+                if (basalt is not None and getattr(basalt, "monitor", None) is not None
+                        and self.command == "POST"
+                        and self.path.split("?")[0] in ("/v1/chat/completions", "/v1/completions")):
+                    mon = basalt.monitor
+                    if 0 < len(body):
+                        try:
+                            jb = json.loads(body.decode("utf-8")) if len(body) <= MON_PARSE_CAP else None
+                            if isinstance(jb, dict):
+                                mm = jb.get("model")
+                                if isinstance(mm, str):
+                                    model = mm
+                                stream = bool(jb.get("stream"))
+                            elif jb is None and len(body) > MON_PARSE_CAP:
+                                # too big to parse: recover the two fields the record needs by pattern,
+                                # best effort, scanning only the first 256 KiB
+                                head = body[:262144]
+                                m = re.search(rb'"model"\s*:\s*"((?:[^"\\]|\\.){0,512})"', head)
+                                if m is not None:
+                                    try:
+                                        model = json.loads(b'"' + m.group(1) + b'"')
+                                    except Exception:
+                                        model = m.group(1).decode("utf-8", "replace")
+                                m = re.search(rb'"stream"\s*:\s*(true|false)', head)
+                                if m is not None:
+                                    stream = m.group(1) == b"true"
+                        except Exception:
+                            pass
+            except Exception:
+                mon = None
             try:
                 conn = http.client.HTTPConnection(b.host, b.port, timeout=args.connect_timeout)
                 conn.connect()
@@ -1484,6 +1531,12 @@ def make_handler(pool, key, args, tracker=None):
                     hdrs["Content-Length"] = str(len(body))
                 conn.request(self.command, self.path, body=body or None, headers=hdrs)
                 sent = True
+                if mon is not None:
+                    try:
+                        rid = uuid.uuid4().hex
+                        mon.begin(rid, self.command, self.path.split("?")[0], model, stream, body, b)
+                    except Exception:
+                        mon = None
                 resp = conn.getresponse()
                 self.send_response(resp.status, resp.reason)
                 clen = resp.getheader("Content-Length")
@@ -1511,6 +1564,21 @@ def make_handler(pool, key, args, tracker=None):
                         chunk = resp.read1(65536)
                         if not chunk:
                             break
+                        total_len += len(chunk)
+                        if mon is not None:
+                            if not ft_seen:
+                                ft_seen = True
+                                try:
+                                    mon.first_token(rid)
+                                except Exception:
+                                    pass
+                            try:
+                                tail.append(chunk)
+                                tail_len += len(chunk)
+                                while tail_len > MON_TAIL_CAP and len(tail) > 1:
+                                    tail_len -= len(tail.pop(0))
+                            except Exception:
+                                pass
                         if cached_chunks is not None:
                             cached_chunks.append(chunk)
                         if resp.isclosed() and not released:
@@ -1530,17 +1598,33 @@ def make_handler(pool, key, args, tracker=None):
                                                  resp.getheader("Content-Type") or "application/json")
                 if stream_close:
                     self.close_connection = True
+                if mon is not None and rid is not None:
+                    try:
+                        mon.finish(rid, resp.status, True, b"".join(tail),
+                                   truncated=(total_len > tail_len))
+                    except Exception:
+                        pass
                 self._log(resp.status, port, t0)
                 return True
             except (OSError, http.client.HTTPException) as e:
                 if writing:   # any write error towards the client (a reset, a timeout) is the client's, not the copy's
                     self.close_connection = True
+                    if mon is not None and rid is not None:
+                        try:
+                            mon.finish(rid, None, False, None, "the client disconnected")
+                        except Exception:
+                            pass
                     self._log("client-gone", port, t0)
                     return True
                 ok = False
                 pool.mark_down(b, ("cut: " if started else "") + type(e).__name__)
                 if started:   # cut mid-answer: nothing more to send; the client sees the answer end
                     self.close_connection = True
+                    if mon is not None and rid is not None:
+                        try:
+                            mon.finish(rid, None, False, None, "the stream was interrupted")
+                        except Exception:
+                            pass
                     self._log("cut", port, t0)
                     return True
                 if sent:      # the copy had the whole request and failed: not sent again (it may have run, or caused it)
@@ -1548,6 +1632,11 @@ def make_handler(pool, key, args, tracker=None):
                         self._err(502, "the copy failed while answering; not retried", "server_error")
                     except OSError:
                         self.close_connection = True
+                    if mon is not None and rid is not None:
+                        try:
+                            mon.finish(rid, None, False, None, "the backend was unreachable")
+                        except Exception:
+                            pass
                     self._log(502, port, t0)
                     return True
                 return False  # it never got the request (refused, reset while sending): another copy may take it

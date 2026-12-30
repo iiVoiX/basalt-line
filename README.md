@@ -22,6 +22,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#migrating-from-b-line">Migration</a> ·
   <a href="#qwen4-on-16-gb-cards">B50 tuning</a> ·
+  <a href="#muse-glimmer-15">Muse Glimmer</a> ·
   <a href="#status">Status</a> ·
   <a href="#credits--licenses">Credits</a>
 </p>
@@ -69,13 +70,33 @@ flowchart LR
 
 ## Quick start
 
+**One command (recommended)** — starts the engine *and* the Basalt console as
+background processes, so you can close SSH afterwards and both keep running:
+
+```bash
+scripts/bline-stack.sh start     # engine :8097 + Basalt console :8098, daemonized
+scripts/bline-stack.sh status    # are they up?
+scripts/bline-stack.sh logs      # follow both logs
+scripts/bline-stack.sh stop
+```
+
+Logs and pid files land in `.stack/`. Every knob — bind address, ports, served
+model name, card class, API key — is an environment variable; the script header
+lists them all (`HOST`, `ENGINE_PORT`, `UI_PORT`, `SERVED_NAME`, `SMALL`,
+`KEY_FILE`).
+
+**By hand**, the same two processes:
+
 ```bash
 # 1) engine on a 16 GB card (Pro B50 class; SMALL=12 for B580-class cards)
 SMALL=16 scripts/b70/serve-smallcard.sh
 
-# 2) Basalt console in front of it — open the URL it prints
+# 2) Basalt console in front of it — it serves the UI on the port it prints
 python3 scripts/bline-router.py        # Linux only
 ```
+
+The router *is* the UI: one port serves the Basalt console, the adapter and the
+monitor API — there is no separate web-server step.
 
 Curious how many experts fit on your card? The budget is host-only arithmetic — no GPU needed:
 
@@ -169,6 +190,25 @@ exact machine — host-only arithmetic, no GPU needed.
 > Speed figures are calibrated from one capped B70 run and remain **estimates** until measured on
 > real B50 hardware. The bench procedure (`scripts/b70/bench.sh`, one knob at a time, correctness
 > gate against `XEN_MOE_CPU=off`) is described in `docs/SMALLCARD.md`.
+
+---
+
+## Muse Glimmer 1.5
+
+This stack also serves **Muse Glimmer 1.5** (Meta Superintelligence Labs, 30B dense, Apache-2.0;
+no weights are distributed here). The full guide — the official INT4 QAT `g256` fast path, TP1/2/4
+multi-card, rotated int4 KV, vision, DFlash speculative drafting, and the verified benchmarks
+(up to ~390 tok/s decode on 4× B70) — lives in [docs/muse-gpu-preview.md](docs/muse-gpu-preview.md).
+
+> [!IMPORTANT]
+> **Not a drop-in for the 16 GB B50.** Muse Glimmer is *dense* — unlike the Qwen4 MoE it has no
+> cold experts to push into host RAM. Its INT4 weights alone need ~14.4 GB of VRAM; with KV cache
+> and activations a 16 GB card has no room. The supported GPU path targets 32 GB B70-class cards
+> (single or multi-card); on a B50, the Qwen4 smallcard route above remains the fit.
+
+Switching over is a model swap behind the same API: router, console and monitor are
+model-agnostic. Point the engine at a Muse checkpoint following the launch examples in the guide,
+and the Basalt console keeps working unchanged — same OpenAI-compatible endpoint, same UI.
 
 ---
 
