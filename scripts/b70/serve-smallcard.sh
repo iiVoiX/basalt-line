@@ -8,14 +8,14 @@
 # Runs in the foreground; use a second terminal for requests.
 #
 # Usage (from the port's repo root):
-#   SMALL=12 CARD=0 MODEL=$HOME/models/qwen4-35b-a3b-w4 scripts/b70/serve-smallcard.sh [extra server flags]
+#   SMALL=12 CARD=0 scripts/b70/serve-smallcard.sh [extra server flags]   # MODEL=... overrides the uncensored default
 #   SMALL      12 (B580 class) or 16 (Pro B50 class): picks the preset models/presets/qwen4-35b-a3b-small<SMALL>.env   [12]
 #   CONTEXT_1M 1 = the tiered 1M-context preset models/presets/qwen4-35b-a3b-small<SMALL>-1m.env (XEN_CONTEXT=1048576,    [0]
 #              a 64K-token KV window in VRAM, the older blocks in pinned host RAM). small16-1m today; small12 follows.
 #   CAP        1 = cap the card's VRAM to what the class shows (11.8 / 15.8 GiB): the test on a 32 GB B70            [0]
 #              or XEN_VRAM_CAP_GIB=<GiB> yourself (docs/SMALLCARD.md has the stricter 11.2 / 15.0 values)
 #   CARD       the Level Zero device index                                                                          [0]
-#   MODEL      the baked 4-bit model folder                                                                [~/models/qwen4-35b-a3b-w4]
+#   MODEL      the baked 4-bit model folder                                                          [~/models/qwen4-35b-a3b-unc-w4]
 #   PORT / HOST and any XEN_* override as in serve-1card.sh (XEN_CONTEXT, XEN_RESERVE, XEN_PLE_RESIDENT=0 for a 32 GB host ...)
 # Here: the DFlash 2 drafter (XEN_DRAFTER_MODEL; NODRAFT=1 turns it off). Not here: the MTP layer, vision, the 4,096-row prompt chunk.
 set -euo pipefail
@@ -23,7 +23,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SMALL=${SMALL:-12}
 case $SMALL in 12) CAPGIB=11.8 ;; 16) CAPGIB=15.8 ;; *) echo "serve-smallcard: SMALL=$SMALL: use 12 or 16" >&2; exit 1 ;; esac
 CARD=${CARD:-0}
-MODEL=$(realpath -m "${MODEL:-$HOME/models/qwen4-35b-a3b-w4}")
+# the uncensored re-bake is the default target since 2 Jan 2027 (OpenUncensored/Qwen4-35B-A3B-Uncensored, baked
+# locally to w4); same architecture and expert format, so the presets and the budget numbers are unchanged
+MODEL=$(realpath -m "${MODEL:-$HOME/models/qwen4-35b-a3b-unc-w4}")
 ENV_ID=qwen4-35b-a3b-small$SMALL
 if [ "${CONTEXT_1M:-0}" = 1 ]; then
   # the -1m preset: XEN_CONTEXT=1048576 with XEN_KV_VRAM_TOKENS (start-server.sh maps it to --kv-pool-tokens); the
