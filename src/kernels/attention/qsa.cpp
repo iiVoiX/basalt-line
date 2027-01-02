@@ -916,6 +916,7 @@ template <QsaKv KV, int G, int TPW = 1, bool TREE = false, bool SPLIT = false>
 sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc) {
   constexpr bool I8 = KV != QsaKv::bf16;  // int8 K codes (V int8 or int4) + per-token scales
   constexpr bool V4 = KV == QsaKv::i8v4;  // V as int4 codes, two per byte
+  constexpr bool I4 = KV == QsaKv::i4;    // offset int4 g64 codes; dequantised (code * s + z) in the loaders
   constexpr int kI = 16, kE = I8 ? 1 : 2;
   constexpr int kTokOff = 0, kKsOff = kTokOff + kTile, kVsOff = kKsOff + kTile;            // floats / ints
   constexpr bool kLines = I8 && !I4 && (G == 6 || G == 8 || SPLIT);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups; 64-B line loads assume 1 B/dim (i4: 0.5)
@@ -1061,8 +1062,9 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
           esimd::simd<uint8_t, 8> lo = raw & 0xF, hi = raw >> 4;  // codes are unsigned
 #pragma unroll
           for (int j = 0; j < 8; ++j)
-            b.select<1, 2>(2 * j) = lo.select<1, 1>(j), b.select<1, 2>(2 * j + 1) = hi.select<1, 1>(j);
-          esimd::simd<bf16, 16> out = esimd::convert<bf16>(b) * s + z;
+            b.template select<1, 1>(2 * j) = lo.select<1, 1>(j), b.template select<1, 1>(2 * j + 1) = hi.select<1, 1>(j);
+          const esimd::simd<float, 16> f = b;  // byte codes widen exactly; the dequant runs in fp32
+          esimd::simd<bf16, 16> out = f * s + z;
           return out;
         };
         // 16 tokens' rows (this item's 16 dims each) as B operand values: int8 codes widen as one
