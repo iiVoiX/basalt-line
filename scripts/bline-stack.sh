@@ -13,6 +13,9 @@
 #   UI_PORT=8098               Basalt console port
 #   SERVED_NAME=claude-bline   model name announced by the engine
 #   SMALL=16                   card size class for serve-smallcard.sh (12|16)
+#   MODEL=~/models/qwen4-35b-a3b-unc-w4
+#                              the baked model folder (the uncensored re-bake is the default)
+#   CONTEXT_1M=0               1 = the tiered 1M-context preset (serve-smallcard.sh's CONTEXT_1M)
 #   KEY_FILE=                  API key file; empty disables key auth
 #                              (default: ~/.local/share/bline/api-key if it exists)
 #   WAIT_SECS=600              how long start waits for the engine to come up
@@ -30,6 +33,8 @@ ENGINE_PORT="${ENGINE_PORT:-8097}"
 UI_PORT="${UI_PORT:-8098}"
 SERVED_NAME="${SERVED_NAME:-claude-bline}"
 SMALL="${SMALL:-16}"
+MODEL="${MODEL:-$HOME/models/qwen4-35b-a3b-unc-w4}"
+CONTEXT_1M="${CONTEXT_1M:-0}"
 WAIT_SECS="${WAIT_SECS:-600}"
 
 # Default to the production key file when it exists, otherwise no key.
@@ -100,7 +105,7 @@ start_engine() {
   echo "starting engine on :$ENGINE_PORT (small-card preset $SMALL, served name '$SERVED_NAME')…"
   local pid
   pid="$(daemonize "$ENGINE_LOG" \
-    env SMALL="$SMALL" HOST="$HOST" PORT="$ENGINE_PORT" XEN_SERVED_NAME="$SERVED_NAME" \
+    env SMALL="$SMALL" MODEL="$MODEL" CONTEXT_1M="$CONTEXT_1M" HOST="$HOST" PORT="$ENGINE_PORT" XEN_SERVED_NAME="$SERVED_NAME" \
     scripts/b70/serve-smallcard.sh "${key_args[@]}")"
   echo "$pid" > "$ENGINE_PID"
   echo "waiting for the engine to come up (weights loading can take minutes)…"
