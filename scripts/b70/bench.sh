@@ -10,6 +10,12 @@
 # Every run writes results.json (every sample), a text report and an HTML page under OUT.
 # The long-context rows (64K / 128K / 192K prompt read, needles, decode at depth) come from long-context.py instead.
 #
+# The 1M-context preset (models/presets/qwen4-35b-a3b-small16-1m.env: tiered KV with a 64K VRAM hot window,
+# rotated-int4 KV, chunked prefill) changes how the engine fits the model, not what the bench measures - it
+# talks to whatever server runs. To bench that server, start it first with CONTEXT_1M=1 (see serve-smallcard.sh),
+# then point the bench at it:
+#   URL=http://127.0.0.1:8097/v1 MODEL=claude-bline scripts/b70/bench.sh qwen4-1m
+#
 # Usage (from the port's repo root, server already running, e.g. in a second terminal):
 #   URL=http://127.0.0.1:8000/v1 scripts/b70/bench.sh [name]
 #   (Qwen3.8: MODEL=qwen38-flash-next-w4a16-intel LEVELS=1,4,8,16,64 scripts/b70/bench.sh qwen38)

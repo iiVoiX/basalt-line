@@ -432,6 +432,9 @@ class StepModel {
   virtual uint64_t spill_disk_bytes() const { return 0; }
   // Records the store's cap or record bound removed, for the engine's Stats::spill_evictions.
   virtual uint64_t spill_evictions() const { return 0; }
+  // Bytes the model's snapshots have moved across PCIe (VRAM <-> pinned host memory) since startup, for the
+  // engine's Stats::host_xfer_bytes.
+  virtual uint64_t host_xfer_bytes() const { return 0; }
 };
 
 struct BatchConfig {

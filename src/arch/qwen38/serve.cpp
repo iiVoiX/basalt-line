@@ -97,9 +97,10 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.step_rows_cap = sr > kernels::kStepRows64 ? kernels::kMaxRows : sr > kernels::kStepRows32 ? kernels::kStepRows64 : 0;  // 64 / 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
-  if (o.kv == "int4") throw serve::OptionError("--kv int4 is built for arch muse; arch qwen38 takes int8|bf16|int8-v4");
-  if (o.kv == "int8-v4h") throw serve::OptionError("--kv int8-v4h: the rotated int8-v4 KV is built for the dense 27B (qwen35); arch qwen38 takes int8|bf16|int8-v4");
-  mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
+  if (o.kv == "int8-v4h") throw serve::OptionError("--kv int8-v4h: the rotated int8-v4 KV is built for the dense 27B (qwen35); arch qwen38 takes int8|bf16|int8-v4|int4");
+  // int4 / rotated-int4 (Muse Glimmer's naming): Hadamard-rotated q/k, per-64 asym int4 K and V
+  mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : (o.kv == "int4" || o.kv == "rotated-int4") ? kernels::QsaKv::i4 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4
+                                                                                             : kernels::QsaKv::i8;
   if (o.kv_split == "tokens" && o.tp != 4)  // two cards per kv head: four cards (2 kv heads)
     throw serve::OptionError("--kv-split tokens: the two cards of a kv head split its tokens, so it needs four cards (--tp 4); at --tp " +
                              std::to_string(o.tp) + " each card holds whole kv heads");
@@ -306,7 +307,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const auto arch = model::open_arch(cfg);
   model::DeployParams p;
   const int cards = o.tp;  // TP1, TP2 or TP4
-  p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4", p.drafter = !mo.mtp_dir.empty();
+  p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4",
+  p.kv_i4 = mo.kv == kernels::QsaKv::i4, p.drafter = !mo.mtp_dir.empty();
   p.kv_shard = mo.kv_split == kernels::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
   const model::Budget b = arch->budget(ck, p);
   serve::MemPlan m;
@@ -437,7 +439,19 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: prompt calls of fewer than %d rows replay recorded graphs (a shape recorded on its run %d, up to %d kept)\n", kPfGraphMaxRows,
                    kPfGraphRecordAt, kPfGraphsMax);
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
-    adapter_->set_depth(o_.mtp_depth);
+    // XEN_DRAFTER_MAX_WINDOW: ceiling of the DFlash2 draft window (drafted tokens per step) the adaptive depth may
+    // pick from; unset/empty/"0" = the full checkpoint depth. The engine's adaptive depth (BatchConfig::adaptive_depth,
+    // which explores the full window every 16th step and scales with the acceptance rate) then works inside this
+    // ceiling; for the DFlash checkpoint it is bounded by block - 1 anyway, so this only ever caps it lower.
+    int draft_window = o_.mtp_depth;
+    if (const char *ew = util::env_value("XEN_DRAFTER_MAX_WINDOW")) {
+      const int w = std::atoi(ew);
+      if (w > 0 && w < draft_window) {
+        draft_window = w;
+        std::fprintf(stderr, "server: XEN_DRAFTER_MAX_WINDOW=%d: draft window capped at %d tokens per step; adaptive depth scales within it\n", w, draft_window);
+      }
+    }
+    adapter_->set_depth(draft_window);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     if (o_.rows32_from > 0) {  // --rows32-from
       if (adapter_->max_rows() < kernels::kStepRows32) throw serve::OptionError("--rows32-from needs 32-row steps (--step-rows 32 or 64)");

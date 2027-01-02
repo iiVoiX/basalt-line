@@ -188,6 +188,10 @@ class BasaltConsole:
         self._ids_cache = []
         self._ids_at = 0.0
         self._exp = {}   # the expert-map state: the last /experts answer, the per-cell rate EMA, the last map
+        # counter baselines (name -> (ts, value)) for the rates derived between frame builds: the PCIe
+        # spillover MB/s (xenithium:host_xfer_bytes_total) and the realized DFlash draft window
+        # (the vllm:spec_decode_*_total pair)
+        self._ctr = {}
         # optional feature modules: a module that fails to load or init is skipped (the console
         # keeps serving state, assets and the control endpoints); order matters - state probes monitor
         self.monitor = None
@@ -248,6 +252,17 @@ class BasaltConsole:
     def _metrics_of(self, b):
         m = b.metrics
         return m if isinstance(m, dict) else {}
+
+    def _ctr_delta(self, name, val, now):
+        """(delta, elapsed_s) for a cumulative counter between frame builds, or (None, dt) with no
+        previous sample. The engine resets its counters during warm-up, so a backwards jump reads as
+        no delta; callers then report nothing for that tick."""
+        prev = self._ctr.get(name)
+        self._ctr[name] = (now, val)
+        if prev is None:
+            return None, 0.0
+        d = val - prev[1]
+        return (d if d >= 0 else None), max(0.05, now - prev[0])
 
     EXP_CELLS_MAX = 576    # the UI's full-block cell count (MAP_CELLS in app.js); bigger maps aggregate onto this many
     EXP_STALE_S = 10.0     # a cached /experts answer older than this is dropped (its rates would be phantom)
@@ -311,14 +326,17 @@ class BasaltConsole:
         tier = [None] * n
         recent = [0.0] * n
         routed = [0.0] * n
+        dhot = 0   # of the routing deltas seen this poll, the share whose expert was in the hot set
         for i in range(n):
             lo = i * pairs // n
             hi = (i + 1) * pairs // n
             dsum = hsum = 0
             for j in range(lo, hi):
-                dsum += _as_int(delta[j]) or 0
+                dj = _as_int(delta[j]) or 0
+                dsum += dj
                 if hot[j] == 1 or hot[j] is True:
                     hsum += 1
+                    dhot += dj
             if idle:
                 rates[i] = 0.0
             else:
@@ -329,7 +347,16 @@ class BasaltConsole:
             routed[i] = max(0.0, rates[i])
         st["rates"] = rates
         amap = {"total": pairs, "tier": tier, "recent": recent, "routed": routed}
+        if not idle:
+            # the hot-expert hit rate is cumulative since startup: of the routing deltas seen so far, the
+            # share whose expert was resident (hot) at the time. An idle poll repeats the same delta; it
+            # must not be counted twice.
+            st["hit_hot"] = (st.get("hit_hot") or 0) + dhot
+            st["hit_all"] = (st.get("hit_all") or 0) + dsum_total
         engine = {"expert_slots": sum(1 for v in hot[:pairs] if v == 1 or v is True), "expert_total": pairs}
+        hit_all = st.get("hit_all") or 0
+        if hit_all > 0:
+            engine["expert_hot_hit_pct"] = round(100.0 * (st.get("hit_hot") or 0) / hit_all, 1)
         st["map"] = amap
         st["engine"] = engine
         return amap, engine
@@ -355,6 +382,7 @@ class BasaltConsole:
         running = waiting_m = 0
         kv_used = kv_cap = slots_total = None
         prompt_total = gen_total = None
+        prefix_q = prefix_h = xfer_total = drafts_total = dtoks_total = None
         for b in up:
             m = self._metrics_of(b)
             running += _as_int(m.get("vllm:num_requests_running")) or 0
@@ -374,6 +402,25 @@ class BasaltConsole:
                 prompt_total = (prompt_total or 0) + p
             if g is not None:
                 gen_total = (gen_total or 0) + g
+            # the 1M-context telemetry: prefix-cache token counters, the PCIe VRAM <-> host-RAM transfer
+            # gauge, and the spec-decode counters the realized DFlash draft window derives from
+            for key, acc in (("vllm:prefix_cache_queries_total", "pq"), ("vllm:prefix_cache_hits_total", "ph"),
+                             ("xenithium:host_xfer_bytes_total", "x"),
+                             ("vllm:spec_decode_num_drafts_total", "dd"),
+                             ("vllm:spec_decode_num_draft_tokens_total", "dt")):
+                v = _as_int(m.get(key))
+                if v is None:
+                    continue
+                if acc == "pq":
+                    prefix_q = (prefix_q or 0) + v
+                elif acc == "ph":
+                    prefix_h = (prefix_h or 0) + v
+                elif acc == "x":
+                    xfer_total = (xfer_total or 0) + v
+                elif acc == "dd":
+                    drafts_total = (drafts_total or 0) + v
+                else:
+                    dtoks_total = (dtoks_total or 0) + v
         if slots_total is None:
             slots_total = (getattr(pool, "max_inflight", 1) or 1) * max(1, len(up))
 
@@ -444,6 +491,25 @@ class BasaltConsole:
                   "max_context": None}
         if eng_expert:
             engine.update(eng_expert)
+
+        # the rates derived between frame builds:
+        # - PCIe KV-spillover MB/s: the prefix cache's VRAM <-> pinned host-RAM transfers (host_xfer_bytes)
+        now = time.monotonic()
+        dx, dt = self._ctr_delta("xfer", xfer_total, now) if xfer_total is not None else (None, 0.0)
+        if dx is not None and dt > 0:
+            engine["kv_pcie_mbps"] = round(dx / dt / 1048576.0, 1)
+        # - the realized DFlash2 window: draft tokens per speculative step (the window XEN_DRAFTER_MAX_WINDOW
+        #   caps is a startup setting; this is what the adaptive depth actually drafts right now)
+        dd, _ = self._ctr_delta("drafts", drafts_total, now) if drafts_total is not None else (None, 0.0)
+        dk, _ = self._ctr_delta("dtoks", dtoks_total, now) if dtoks_total is not None else (None, 0.0)
+        if dd is not None and dk is not None and dd > 0:
+            engine["draft_window"] = round(dk / dd, 2)
+        # - prefix-cache hit/miss (prompt-token counters from the server)
+        if prefix_q is not None and prefix_q > 0:
+            hits = prefix_h or 0
+            engine["prefix_hit_pct"] = round(100.0 * hits / prefix_q, 1)
+            engine["prefix_hits"] = hits
+            engine["prefix_misses"] = prefix_q - hits
 
         frame = {
             "engine": engine,

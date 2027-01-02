@@ -94,6 +94,7 @@ enum class QsaKv : uint8_t { bf16, i8, i8v4, i4 };  // i8v4: K int8, V int4; i4:
 enum class QsaKvSplit : uint8_t { heads, tokens };
 inline bool qsa_kv_scaled(QsaKv kv) { return kv != QsaKv::bf16; }  // 8-bit (4-bit V) codes + scale pools
 inline bool qsa_kv_v4(QsaKv kv) { return kv == QsaKv::i8v4; }
+inline bool qsa_kv_i4(QsaKv kv) { return kv == QsaKv::i4; }  // rotated-int4: Hadamard-rotated q/k, per-64 asym int4 K & V
 
 struct QsaShape {
   int hidden = 0, q_heads = 0, kv_heads = 0;  // the whole model
@@ -137,8 +138,11 @@ struct QsaShape {
   int idx_n() const { return (kQsaIdxHeads + 1) * kQsaIdxDim; }
   int o_k() const { return hq() * kQsaDim; }
   int kv_elem() const { return kv == QsaKv::bf16 ? 2 : 1; }                  // K bytes per element
-  int v_row_bytes() const { return qsa_kv_v4(kv) ? kQsaDim / 2 : kQsaDim * kv_elem(); }  // one token's V of one head
-  int v_scale_bytes() const { return qsa_kv_v4(kv) ? kQsaV4Scales * 2 : 4; }  // V scale bytes per (token, kv head)
+  int k_row_bytes() const { return qsa_kv_i4(kv) ? kQsaDim / 2 : kQsaDim * kv_elem(); }  // one token's K of one head
+  int v_row_bytes() const { return (qsa_kv_v4(kv) || qsa_kv_i4(kv)) ? kQsaDim / 2 : kQsaDim * kv_elem(); }  // ... V ...
+  // V scale bytes per (token, kv head): int8-v4 one bf16 per 32 dims; i4 one (s, z) bf16 pair per 64 dims
+  // (kQsaDim / 64 x 4 bytes); bf16 / int8 a single fp32.
+  int v_scale_bytes() const { return qsa_kv_v4(kv) ? kQsaV4Scales * 2 : qsa_kv_i4(kv) ? 16 : 4; }
 };
 
 // The attention kernel's built head groups: qwen4_exp's 12 q heads per kv head (12 or 6 per card, or 12 with the split by

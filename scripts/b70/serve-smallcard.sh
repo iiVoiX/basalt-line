@@ -10,6 +10,8 @@
 # Usage (from the port's repo root):
 #   SMALL=12 CARD=0 MODEL=$HOME/models/qwen4-35b-a3b-w4 scripts/b70/serve-smallcard.sh [extra server flags]
 #   SMALL      12 (B580 class) or 16 (Pro B50 class): picks the preset models/presets/qwen4-35b-a3b-small<SMALL>.env   [12]
+#   CONTEXT_1M 1 = the tiered 1M-context preset models/presets/qwen4-35b-a3b-small<SMALL>-1m.env (XEN_CONTEXT=1048576,    [0]
+#              a 64K-token KV window in VRAM, the older blocks in pinned host RAM). small16-1m today; small12 follows.
 #   CAP        1 = cap the card's VRAM to what the class shows (11.8 / 15.8 GiB): the test on a 32 GB B70            [0]
 #              or XEN_VRAM_CAP_GIB=<GiB> yourself (docs/SMALLCARD.md has the stricter 11.2 / 15.0 values)
 #   CARD       the Level Zero device index                                                                          [0]
@@ -23,6 +25,12 @@ case $SMALL in 12) CAPGIB=11.8 ;; 16) CAPGIB=15.8 ;; *) echo "serve-smallcard: S
 CARD=${CARD:-0}
 MODEL=$(realpath -m "${MODEL:-$HOME/models/qwen4-35b-a3b-w4}")
 ENV_ID=qwen4-35b-a3b-small$SMALL
+if [ "${CONTEXT_1M:-0}" = 1 ]; then
+  # the -1m preset: XEN_CONTEXT=1048576 with XEN_KV_VRAM_TOKENS (start-server.sh maps it to --kv-pool-tokens); the
+  # KV older than the VRAM window lives in pinned host RAM and on the NVMe tier (docs/SMALLCARD.md, "1M context")
+  ENV_ID=$ENV_ID-1m
+  echo "serve-smallcard: CONTEXT_1M=1: the tiered 1M preset $ENV_ID (a 64K-token VRAM KV window, the rest in host RAM)" >&2
+fi
 [ -x build/xenithium-server ] || { echo "run from the port's repo root after build.sh" >&2; exit 1; }
 [ -f "$MODEL/config.json" ] || { echo "no baked model at $MODEL (bake.sh, or set MODEL)" >&2; exit 1; }
 [ -f "models/presets/$ENV_ID.env" ] || { echo "serve-smallcard: no models/presets/$ENV_ID.env in this checkout" >&2; exit 1; }

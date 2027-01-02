@@ -91,6 +91,24 @@ inline int i4_enc(float v, float inv) {
   return static_cast<int>(t > 7.f ? 7.f : (t < -7.f ? -7.f : t));
 }
 
+// ---- rotated-int4 KV (QsaKv::i4): the fixed Rademacher signs and the H_128 normalisation of Muse Glimmer's
+// int4 path (engine_kernels.cpp) ---- a balanced 128-bit mask (32 +1 / 32 -1 per 64-dim half) for the randomized
+// Hadamard H_128 * D; the forward applies (1 / sqrt(128)) * H_128 * D per 128-dim half.
+inline constexpr uint64_t kQsaRotMaskLo = 0xa4edd986d2cf1984ull;
+inline constexpr uint64_t kQsaRotMaskHi = 0xf68a3b3890a6c375ull;
+inline constexpr float kQsaInvSqrt128 = 0.08838834764831845f;
+// the sign of dim j (j < 128) of one 128-dim half: +1 where the mask's bit is set, else -1 (rot128_sign).
+inline float qsa_rot_sign(int j) {
+  const uint64_t bit = j < 64 ? ((kQsaRotMaskLo >> j) & 1ull) : ((kQsaRotMaskHi >> (j - 64)) & 1ull);
+  return bit ? 1.f : -1.f;
+}
+// the unsigned int4 code of a rotated value (i4_store's code path): rne((v - z) (1 / s)) clamped to [0, 15];
+// s = 0 (a degenerate group): inv 0 makes every code 0.
+inline int u4_enc(float v, float z, float inv) {
+  const float t = sycl::rint((v - z) * inv);
+  return static_cast<int>(t > 15.f ? 15.f : (t < 0.f ? 0.f : t));
+}
+
 // QAT NVFP4 (QsaShape::fp4_qat): the E4M3 value of a scale already clamped to [2^-9, 448], RNE (== qsa_e4m3_value of
 // qsa_e4m3_bits): subnormals below 2^-6 are multiples of 2^-9, normals keep 3 mantissa bits.
 inline float e4m3_round(float v) {
@@ -179,12 +197,53 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
         const float v = e2m1_mag(code) * sc;
         return sycl::signbit(x) ? -v : v;
       };
+      // ---- rotated-int4 KV (QsaKv::i4), Muse Glimmer's path on a 256-dim row ----
+      // the randomised Hadamard H_128 * D per 128-dim half, in place through buf (fp4_rt's leading-barrier
+      // pattern). All lanes of the work-group call it; lane d holds dim d and pairs with lane d ^ sh.
+      [[maybe_unused]] auto rot_i4 = [&](float x) {
+        sycl::group_barrier(grp);  // buf's earlier readers are done
+        buf[d] = x * qsa_rot_sign(d & 127) * kQsaInvSqrt128;
+        for (int sh = 1; sh <= 64; sh <<= 1) {
+          sycl::group_barrier(grp);
+          const float o = buf[d ^ sh];  // same 128-dim half (sh <= 64): the partner's pre-pass value
+          sycl::group_barrier(grp);
+          x = (d & sh) ? o - x : x + o;  // QkPrepI4K's i0 += i1, i1 = i0 - i1
+          buf[d] = x;
+        }
+        sycl::group_barrier(grp);
+        return x;
+      };
+      // one (token, kv head)'s 64-dim group quantised to unsigned int4 with an offset (i4_store's path):
+      // scale s and min z, bf16-rounded; codes [0, 15], two per byte, lane d's in the low nibble. All lanes call it.
+      [[maybe_unused]] auto i4_quant = [&](float x, size_t slot, uint8_t *dst, float *sp) {
+        sycl::group_barrier(grp);
+        buf[d] = x;
+        sycl::group_barrier(grp);
+        const int g0 = d & ~63;  // this lane's group's dims 0..63 scan (serial per lane, like the fp4 path)
+        float mn = buf[g0], mx = buf[g0];
+        for (int j = 1; j < 64; ++j) {
+          const float t = buf[g0 + j];
+          mn = sycl::fmin(mn, t);
+          mx = sycl::fmax(mx, t);
+        }
+        const float zf = bfr(mn);
+        const float sf = bfr(mx > zf ? (mx - zf) / 15.f : 0.f);
+        const float inv_s = sf > 0.f ? 1.f / sf : 0.f;
+        if ((d & 63) == 0) {  // the group's scale word: s in the low halfword, z in the high
+          const uint32_t w = (sycl::bit_cast<uint32_t>(sf) >> 16) | (sycl::bit_cast<uint32_t>(zf) & 0xFFFF0000u);
+          reinterpret_cast<uint32_t *>(sp)[slot * 4 + (d >> 6)] = w;
+        }
+        const int cv = u4_enc(x, zf, inv_s);
+        const int c1 = sycl::permute_group_by_xor(it.get_sub_group(), cv, 1);  // lane d + 1's code
+        if ((d & 1) == 0) dst[slot * (kD / 2) + (d >> 1)] = static_cast<uint8_t>((cv & 0xF) | ((c1 & 0xF) << 4));
+      };
       const float *yr = y + static_cast<size_t>(r) * ldy;
       if (u < aq) {
         // (one kv head per card with the split: its own heads are [side hq, side hq + hq) of the kv head's)
         const bool own = ways == 1 || u / hq == side;
         const int col = own ? (u % hq) * 2 * kD : qn + (u % hq) * kD;
-        const float o = norm_rope(bfr(yr[col + d]), kD, qnw, vpos, r);
+        float o = norm_rope(bfr(yr[col + d]), kD, qnw, vpos, r);
+        if constexpr (KV == QsaKv::i4) o = rot_i4(o);  // q rotated to meet the rotated k
         qo[(static_cast<size_t>(r) * aq + u) * kD + d] = bf16(o);
       } else if (u < aq + hkv) {
         const int kh = u - aq;
@@ -204,11 +263,16 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
           kn = fp4_rt(kn);
           vv = fp4_rt(vv);
         }
-        if constexpr (KV != QsaKv::bf16) {
+        if constexpr (KV == QsaKv::i4) kn = rot_i4(kn);  // q and k rotated; V stays unrotated (option b)
+        if constexpr (KV == QsaKv::i4) {
+          i4_quant(kn, slot, kp, ksp);  // 4 offset int4 groups per row: codes + (s, z) words for K and for V
+          i4_quant(vv, slot, vp, vsp);
+        } else if constexpr (KV != QsaKv::bf16) {
           // The four IEEE divisions (a software sequence, fdiv_rn) once per work-group, each in its own
           // sub-group, broadcast through SLM (not once per lane).
           namespace imf = sycl::ext::intel::math;
           constexpr bool V4 = KV == QsaKv::i8v4;
+        constexpr bool I4 = KV == QsaKv::i4;  // offset int4 g64 codes; dequantised (code * s + z) in the loaders
           constexpr float vq = V4 ? 7.f : 127.f;  // V's largest code
           const float ka = sycl::reduce_over_group(grp, sycl::fabs(kn), sycl::maximum<float>());
           const float va = sycl::reduce_over_group(grp, sycl::fabs(vv), sycl::maximum<float>());
@@ -854,7 +918,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
   constexpr bool V4 = KV == QsaKv::i8v4;  // V as int4 codes, two per byte
   constexpr int kI = 16, kE = I8 ? 1 : 2;
   constexpr int kTokOff = 0, kKsOff = kTokOff + kTile, kVsOff = kKsOff + kTile;            // floats / ints
-  constexpr bool kLines = I8 && (G == 6 || G == 8 || SPLIT);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
+  constexpr bool kLines = I8 && !I4 && (G == 6 || G == 8 || SPLIT);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups; 64-B line loads assume 1 B/dim (i4: 0.5)
   constexpr int kLq = 4;                               // kLines: an item = 1 / kLq of the dims x 1 / kLq of the tile's tokens
   constexpr int kSubs = kTile / 16;
   static_assert(kI == kLq * kLq && kD == kLq * 64 && kSubs == kLq, "kLines: 16 items = 4 dim quarters (a 64-byte line each) x 4 x 16 tokens");
@@ -961,7 +1025,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
               slot = (pages[tok / kQsaPage] * hkv + kvh) * kQsaPage + (tok % kQsaPage);
             }
             sl[j] = slot;
-            if constexpr (I8) {
+            if constexpr (I8 && !I4) {  // i4: (s, z) live in the scale words, applied in the loaders
               kss[j] = ksp[slot];
               if constexpr (!V4) vss[j] = vsp[slot];  // int8-v4: per 16-dim slot, applied per item in P V
             }
@@ -985,11 +1049,31 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
           }
           return v;
         };
+        // i4 row of one token, this item's 16 dims: 8 bytes of unsigned g64 codes at slot * (kD / 2) + i * 8, one
+        // (s, z) scale word per 64 dims (s in the low halfword, z in the high); dequant code * s + z. Nibble order
+        // matches i4_quant (lo nibble = even dim) so the result is in the same [dim] order as row16b's.
+        auto i4row = [&](const uint8_t *base, const uint32_t *sp, int slot) SYCL_ESIMD_FUNCTION {
+          esimd::simd<uint8_t, 8> raw = esimd::block_load<uint8_t, 8>(base + static_cast<size_t>(slot) * (kD / 2) + i * 8);
+          const uint32_t w = sp[slot * 4 + (i >> 2)];
+          const float s = std::bit_cast<float>(w << 16);
+          const float z = std::bit_cast<float>(w & 0xFFFF0000u);
+          esimd::simd<uint8_t, 16> b;
+          esimd::simd<uint8_t, 8> lo = raw & 0xF, hi = raw >> 4;  // codes are unsigned
+#pragma unroll
+          for (int j = 0; j < 8; ++j)
+            b.select<1, 2>(2 * j) = lo.select<1, 1>(j), b.select<1, 2>(2 * j + 1) = hi.select<1, 1>(j);
+          esimd::simd<bf16, 16> out = esimd::convert<bf16>(b) * s + z;
+          return out;
+        };
         // 16 tokens' rows (this item's 16 dims each) as B operand values: int8 codes widen as one
         // 256-element batch (exact)
         auto tile16 = [&](const uint8_t *base, esimd::simd<int32_t, 16> sl) SYCL_ESIMD_FUNCTION {
           esimd::simd<bf16, 256> out;
-          if constexpr (I8) {
+          if constexpr (I4) {
+#pragma unroll
+            for (int tl = 0; tl < 16; ++tl)
+              out.template select<16, 1>(tl * 16) = i4row(base, reinterpret_cast<const uint32_t *>(ksp), sl[tl]);
+          } else if constexpr (I8) {
             esimd::simd<uint8_t, 256> raw;
 #pragma unroll
             for (int tl = 0; tl < 16; ++tl)
@@ -1004,9 +1088,16 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
           return out;
         };
         // V's tile: int4 codes (V4) = 8 bytes of this item's 16 dims per token, one 32-dword gather; nibbles widen
-        // exactly (|code| <= 7) to the same [token][dim] order as tile16's
+        // exactly (|code| <= 7) to the same [token][dim] order as tile16's. i4: same 8 bytes per token, dequantised
+        // per token with V's own (s, z) word.
         auto tile16v = [&](esimd::simd<int32_t, 16> sl) SYCL_ESIMD_FUNCTION {
-          if constexpr (V4) {
+          if constexpr (I4) {
+            esimd::simd<bf16, 256> out;
+#pragma unroll
+            for (int tl = 0; tl < 16; ++tl)
+              out.template select<16, 1>(tl * 16) = i4row(vp, reinterpret_cast<const uint32_t *>(vsp), sl[tl]);
+            return out;
+          } else if constexpr (V4) {
             esimd::simd<uint32_t, 32> off;
             const esimd::simd<uint32_t, 16> rb = esimd::simd<uint32_t, 16>(sl) * static_cast<uint32_t>(kD / 2) + static_cast<uint32_t>(i * 8);
             off.template select<16, 2>(0) = rb;
@@ -1073,7 +1164,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
           for (int j = 0; j < G; ++j) {
             const int o = i * G + j, h = o / 16, tl = o % 16;
             float sv = acc[j] * kmul;
-            if constexpr (I8) sv *= static_cast<float>(ks[tl]);
+            if constexpr (I8 && !I4) sv *= static_cast<float>(ks[tl]);  // i4: (s, z) applied in the loaders
             esimd::slm_scalar_store<float>(so(kScOff + h * kTile + sub * 16 + tl), sv);
           }
         };
@@ -1163,7 +1254,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
             Mrun = mx;
             Lrun = l;
           }
-          if constexpr (I8 && !V4) pe *= esimd::slm_block_load<float, kTile>(so(kVsOff));
+          if constexpr (I8 && !V4 && !I4) pe *= esimd::slm_block_load<float, kTile>(so(kVsOff));  // i4: (s, z) in the loaders
           esimd::slm_block_store<float, kTile>(so(kPvOff + i * kTile), pe);
         }
         esimd::barrier();
@@ -1443,6 +1534,7 @@ sycl::event prep_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaWeight
   switch (s.kv) {
     case QsaKv::i8: return prep<QsaKv::i8, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
     case QsaKv::i8v4: return prep<QsaKv::i8v4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
+    case QsaKv::i4: return prep<QsaKv::i4, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
     default: return prep<QsaKv::bf16, TREE>(q, s, rows, w, c, rope, sw, sc, ring_from);
   }
 }
@@ -1464,6 +1556,7 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
       switch (s.kv) {
         case QsaKv::i8: return attn<QsaKv::i8, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
         case QsaKv::i8v4: return attn<QsaKv::i8v4, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
+        case QsaKv::i4: return attn<QsaKv::i4, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
         default: return attn<QsaKv::bf16, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);
       }
     }
@@ -1472,6 +1565,7 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
   switch (s.kv) {
     case QsaKv::i8: return attn<QsaKv::i8, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
     case QsaKv::i8v4: return attn<QsaKv::i8v4, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
+    case QsaKv::i4: return attn<QsaKv::i4, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
     default: return attn<QsaKv::bf16, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
   }
 }
@@ -1564,9 +1658,14 @@ const char *qsa_stage_name(QsaStage s) {
   return i >= 0 && i < static_cast<int>(QsaStage::kCount) ? n[i] : "?";
 }
 
-size_t qsa_page_kv_bytes(const QsaShape &s) { return static_cast<size_t>(s.hkv()) * s.page_tokens() * kD * s.kv_elem(); }
+size_t qsa_page_kv_bytes(const QsaShape &s) {
+  return qsa_kv_i4(s.kv) ? static_cast<size_t>(s.hkv()) * s.page_tokens() * kD / 2
+                         : static_cast<size_t>(s.hkv()) * s.page_tokens() * kD * s.kv_elem();
+}
 size_t qsa_page_v_bytes(const QsaShape &s) { return static_cast<size_t>(s.hkv()) * s.page_tokens() * s.v_row_bytes(); }
-size_t qsa_page_scale_floats(const QsaShape &s) { return static_cast<size_t>(s.hkv()) * s.page_tokens(); }
+size_t qsa_page_scale_floats(const QsaShape &s) {
+  return static_cast<size_t>(s.hkv()) * s.page_tokens() * (qsa_kv_i4(s.kv) ? 4u : 1u);  // i4: one (s, z) word per 64 dims
+}
 size_t qsa_page_vscale_floats(const QsaShape &s) { return static_cast<size_t>(s.hkv()) * s.page_tokens() * s.v_scale_bytes() / 4; }
 size_t qsa_pair_words(int rows_max, int hq) { return 2ull * rows_max * hq * kQsaPairWords; }
 size_t qsa_pair_floats(int rows_max, int hq) { return static_cast<size_t>(rows_max) * hq * kQsaPairWords; }
@@ -1682,9 +1781,9 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
   // the path is the main chain: every row already sits at its position (the split: the tree rows' K / V are in the step
   // area, so every accepted position moves)
   if (!moves && s.kv_ways() == 1) return {};
-  const int hkv = s.hkv(), krow = kD * s.kv_elem(), vrow = s.v_row_bytes();
+  const int hkv = s.hkv(), krow = s.k_row_bytes(), vrow = s.v_row_bytes();
   const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens();
-  const bool scaled = qsa_kv_scaled(s.kv), v4 = qsa_kv_v4(s.kv);
+  const bool scaled = qsa_kv_scaled(s.kv), v4 = qsa_kv_v4(s.kv), i4 = qsa_kv_i4(s.kv);
   sycl::event e;
   for (int l0 = 0; l0 < n_caches; l0 += kQsaMoveCaches) {
     const int nl = std::min(kQsaMoveCaches, n_caches - l0);
@@ -1713,9 +1812,14 @@ sycl::event qsa_kv_move(sycl::queue &q, const QsaShape &s, const QsaCache *cache
           if (c * kMoveChunk < krow) reinterpret_cast<chunk *>(b.k[l] + dst * krow)[c] = reinterpret_cast<const chunk *>(b.k[l] + src * krow)[c];
           if (c * kMoveChunk < vrow) reinterpret_cast<chunk *>(b.v[l] + dst * vrow)[c] = reinterpret_cast<const chunk *>(b.v[l] + src * vrow)[c];
           if (scaled && c == 0) {
-            b.ks[l][dst] = b.ks[l][src];
-            if (v4) reinterpret_cast<chunk *>(b.vs[l])[dst] = reinterpret_cast<const chunk *>(b.vs[l])[src];  // 8 bf16 scales
-            else b.vs[l][dst] = b.vs[l][src];
+            if (i4) {  // one (s, z) word per 64 dims: a 16-byte copy of each row's K and V scales
+              reinterpret_cast<chunk *>(b.ks[l])[dst] = reinterpret_cast<const chunk *>(b.ks[l])[src];
+              reinterpret_cast<chunk *>(b.vs[l])[dst] = reinterpret_cast<const chunk *>(b.vs[l])[src];
+            } else {
+              b.ks[l][dst] = b.ks[l][src];
+              if (v4) reinterpret_cast<chunk *>(b.vs[l])[dst] = reinterpret_cast<const chunk *>(b.vs[l])[src];  // 8 bf16 scales
+              else b.vs[l][dst] = b.vs[l][src];
+            }
           }
         }
         if (fx == x) continue;  // the index keys of a main-chain position are in place
@@ -1781,9 +1885,9 @@ sycl::event qsa_kv_move_many(sycl::queue &q, const QsaShape &s, const QsaCache *
     if (moves || s.kv_ways() > 1) active[n_active++] = Seg{ms.slot, ms.p0, ms.r0, mv.n, word};
   }
   if (n_active == 0) return {};
-  const int hkv = s.hkv(), krow = kD * s.kv_elem(), vrow = s.v_row_bytes();
+  const int hkv = s.hkv(), krow = s.k_row_bytes(), vrow = s.v_row_bytes();
   const int ways = s.kv_ways(), side = s.kv_side(), ptok = s.page_tokens();
-  const bool scaled = qsa_kv_scaled(s.kv), v4 = qsa_kv_v4(s.kv);
+  const bool scaled = qsa_kv_scaled(s.kv), v4 = qsa_kv_v4(s.kv), i4 = qsa_kv_i4(s.kv);
   sycl::event e;
   for (int l0 = 0; l0 < n_caches; l0 += kQsaMoveCaches) {
     const int nl = std::min(kQsaMoveCaches, n_caches - l0);
@@ -1810,9 +1914,14 @@ sycl::event qsa_kv_move_many(sycl::queue &q, const QsaShape &s, const QsaCache *
           if (c * kMoveChunk < krow) reinterpret_cast<chunk *>(b.k[l] + dst * krow)[c] = reinterpret_cast<const chunk *>(b.k[l] + src * krow)[c];
           if (c * kMoveChunk < vrow) reinterpret_cast<chunk *>(b.v[l] + dst * vrow)[c] = reinterpret_cast<const chunk *>(b.v[l] + src * vrow)[c];
           if (scaled && c == 0) {
-            b.ks[l][dst] = b.ks[l][src];
-            if (v4) reinterpret_cast<chunk *>(b.vs[l])[dst] = reinterpret_cast<const chunk *>(b.vs[l])[src];
-            else b.vs[l][dst] = b.vs[l][src];
+            if (i4) {  // one (s, z) word per 64 dims: a 16-byte copy of each row's K and V scales
+              reinterpret_cast<chunk *>(b.ks[l])[dst] = reinterpret_cast<const chunk *>(b.ks[l])[src];
+              reinterpret_cast<chunk *>(b.vs[l])[dst] = reinterpret_cast<const chunk *>(b.vs[l])[src];
+            } else {
+              b.ks[l][dst] = b.ks[l][src];
+              if (v4) reinterpret_cast<chunk *>(b.vs[l])[dst] = reinterpret_cast<const chunk *>(b.vs[l])[src];
+              else b.vs[l][dst] = b.vs[l][src];
+            }
           }
         }
         if (fx == x) continue;

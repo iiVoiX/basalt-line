@@ -186,6 +186,13 @@ export XEN_SLOTS_WIDE
 XEN_CONTEXT=${XEN_CONTEXT:-262144}
 XEN_MAX_OUTPUT_TOKENS=${XEN_MAX_OUTPUT_TOKENS:-0}
 XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-auto}
+# XEN_KV_VRAM_TOKENS: the VRAM hot window of the tiered KV cache (models/presets/qwen4-35b-a3b-small16-1m.env). It
+# IS the paged pool, so it maps onto --kv-pool-tokens; KV older than the window spills to pinned host RAM and the
+# NVMe Tier-2 (src/arch/qwen38/kv_spill.cpp, docs/SMALLCARD.md). An explicit XEN_KV_POOL_TOKENS always wins.
+if [[ -n "${XEN_KV_VRAM_TOKENS:-}" && "$XEN_KV_POOL_TOKENS" == auto ]]; then
+  XEN_KV_POOL_TOKENS=$XEN_KV_VRAM_TOKENS
+  echo "start-server: XEN_KV_VRAM_TOKENS=$XEN_KV_VRAM_TOKENS -> KV pool = the VRAM hot window; older KV blocks spill to host RAM" >&2
+fi
 XEN_KV=${XEN_KV:-int8}
 XEN_KV_SPLIT=${XEN_KV_SPLIT:-heads}
 XEN_HOT=${XEN_HOT:-}
@@ -265,6 +272,8 @@ XEN_DRAFTER_TREE_NOISE=${XEN_DRAFTER_TREE_NOISE:-auto}
 XEN_STEP_ROWS=${XEN_STEP_ROWS:-0}
 XEN_SEG_ROWS=${XEN_SEG_ROWS:-16}
 XEN_DRAFT_DEPTHS=${XEN_DRAFT_DEPTHS:-}
+# qwen38: ceiling of the DFlash2 draft window (drafted tokens per step); the adaptive depth scales inside it
+XEN_DRAFTER_MAX_WINDOW=${XEN_DRAFTER_MAX_WINDOW:-}
 XEN_DRAFTER_WIDE=${XEN_DRAFTER_WIDE:-7}
 XEN_DRAFTER_TREE_WIDE=${XEN_DRAFTER_TREE_WIDE:-15}
 XEN_DRAFTER_MTP_FROM=${XEN_DRAFTER_MTP_FROM:-9}

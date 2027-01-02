@@ -240,6 +240,9 @@ struct Stats {
   // those resumes skipped, the records the byte cap or the record bound removed, and the bytes held now.
   uint64_t spill_saves = 0, spill_restores = 0, spill_skipped_tokens = 0, spill_evictions = 0;
   uint64_t spill_bytes = 0;
+  // Bytes the model's snapshots have moved across PCIe (VRAM <-> the prefix cache's pinned host RAM) since
+  // startup; a counter, so the UI derives MB/s from its deltas.
+  uint64_t host_xfer_bytes = 0;
   // Tier-2 reloads whose record had moved in the index between its choice and its reload (place's own evictions wrote
   // records first); before c558 the reload took whatever record then stood at the old place.
   uint64_t spill_index_moved = 0;

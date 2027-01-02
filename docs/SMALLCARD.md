@@ -46,8 +46,8 @@ small one, a preset that budgets for it, and a way for the installer to accept s
 | file | what |
 | --- | --- |
 | `XEN_VRAM_CAP_GIB` (`include/xenithium/util/cards.hpp`, `src/rt/card.cpp`, `src/rt/l0.cpp`, `src/rt/device.cpp`) | the VRAM cap: every budget sees at most this many GiB per card. Unset / empty / `0` / `off` = no cap. A number from 4 to 1024, plain decimal, else the server refuses to start (exit 2) |
-| `models/presets/qwen4-35b-a3b-small12.env`, `-small16.env` | the two presets, opt-in by name only (`XEN_PRESET_EXPLICIT=1`) |
-| `scripts/b70/serve-smallcard.sh` | starts one card with a preset; `CAP=1` applies the cap for the class |
+| `models/presets/qwen4-35b-a3b-small12.env`, `-small16.env`, `-small16-1m.env` | the presets, opt-in by name only (`XEN_PRESET_EXPLICIT=1`); the `-1m` one is the tiered 1M-context run (section below) |
+| `scripts/b70/serve-smallcard.sh` | starts one card with a preset; `CAP=1` applies the cap for the class; `CONTEXT_1M=1` switches `SMALL=16` to the tiered 1M preset |
 | `scripts/install.sh --small-cards` | accepts B580 / Pro B50 cards (PCI ids `e20b`, `e20c`, `e212`) with a warning, one card per copy, the matching preset; without the flag they are listed and left alone; Alchemist cards (A770 `56a0` ...) are named as not supported |
 | `scripts/smallcard-budget.py` | the budget and speed tables below, no GPU, no model needed |
 | `tests/test_smallcard.cpp`, `tests/test_cards.cpp`, `tests/install/test-install.sh` | host tests (below) |
@@ -113,6 +113,35 @@ to the low-RAM mode (`XEN_PLE_RESIDENT=0`, `XEN_PREFIX_CACHE_GIB=3`). The budget
 Fewer hot experts means a higher cold miss rate: expect the lower third of the 16 GB row of Expected speed until a measured
 run says otherwise. Raise the margin back up when the card also drives your monitors (Windows keeps the desktop's memory on
 it), and check `SERVE_PLAN=1` for the exact host line.
+
+## 1M context: the tiered preset (`qwen4-35b-a3b-small16-1m`)
+
+`XEN_CONTEXT=1048576` on one 16 GB card, one user. Start it with `CONTEXT_1M=1 SMALL=16 scripts/b70/serve-smallcard.sh` (or
+`XEN_MODEL_ENV=qwen4-35b-a3b-small16-1m` with `XEN_Q38_TP=1`); opt-in by name only, like the other presets. Four switches make the
+million-token context fit, and each is one the budget script covers:
+
+| part | switch | what it does |
+| --- | --- | --- |
+| rotated-int4 KV | `XEN_KV=rotated-int4` (the preset's default) | Muse Glimmer's KV quant (`docs/muse-gpu-preview.md`): Hadamard-rotated q and k (FWHT-128; V stays unrotated), asymmetric int4 K and V in per-64 groups. 4,936 instead of 8,720 bytes per token — the full 1M KV drops to about 5.2 GB from about 8.5. `--kv i4` in the budget script; int8-v4 stays a one-line swap for max fidelity |
+| tiered KV cache | `XEN_KV_VRAM_TOKENS=65536` | the newest 65,536 tokens are the VRAM hot window (the engine's paged pool: **0.33 GiB**); every older block is staged into pinned host RAM (`sycl::malloc_host`, zero-copy PCIe DMA) and, once evicted from there, on the NVMe Tier-2 (`XEN_KV_SPILL_DIR`). `start-server.sh` maps it to `--kv-pool-tokens` when that is unset |
+| chunked prefill | `XEN_PREFILL_CHUNK=1024` | the 4,096-row default would cost 1.6 GiB more prompt-chunk scratch — the very room the tiered KV frees for experts |
+| prefix cache | `XEN_PREFIX_CACHE_GIB=4` | hash-matched re-prefill skips in pinned host RAM; a long document then answers follow-ups without re-reading the 1M |
+
+The budget (`scripts/smallcard-budget.py --card 15.8 --context 1048576 --kv-vram-tokens 65536 --drafter --kv i4`, or the
+`16 GB (Pro B50), 1M tiered` scenario): only the VRAM window counts against the card. That is **6,807 hot experts of 10,240
+(66 %)** — 488 more than the same card at 131K context with the drafter (6,319), because the 1M context costs 0.33 GiB of KV
+instead of 1.06 GiB. Host side: the spillover is **4.91 GiB** (rotated-int4; 7.98 at int8-v4, which still fits) and the 64 GB
+host keeps 37.7 GiB free beside the 21.1 GB engram table (`XEN_PLE_RESIDENT=1`) and the ~5.2 GiB of cold experts.
+
+**The DFlash2 draft window** is `XEN_DRAFTER_MAX_WINDOW` (8 in the preset): a cap on what the adaptive depth drafts per step;
+the engine still scales the window down from the acceptance rate over the last steps (exploring every 16th step). The
+checkpoint is the ceiling — the DFlash2 block drafts `block - 1 = 7` tokens, so a window above 7 buys nothing today.
+
+**The console shows the result** (the Basalt engine panel, `scripts/bline_basalt.py`): the hot-expert hit rate
+(`expert_hot_hit_pct`, cumulative since startup), the PCIe KV-spillover rate (`kv_pcie_mbps`, from the
+`xenithium:host_xfer_bytes_total` counter), the realized draft window (`draft_window`, draft tokens per speculative step),
+and the prefix-cache hit/miss counts (`prefix_hit_pct`, `prefix_hits`, `prefix_misses` from the server's prefix-cache token
+counters).
 
 ## Expected speed
 

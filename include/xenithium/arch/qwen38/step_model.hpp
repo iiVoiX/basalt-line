@@ -297,6 +297,7 @@ class StepModelAdapter final : public core::StepModel {
   bool spill_has(uint64_t key) const override { return m_.spill_has(key); }
   uint64_t spill_disk_bytes() const override { return m_.spill_disk_bytes(); }
   uint64_t spill_evictions() const override { return m_.spill_evictions(); }
+  uint64_t host_xfer_bytes() const override { return m_.host_xfer_bytes(); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   int kv_page_tokens() const override { return model::KvPages::kPageTokens; }
   // Prefill calls that start and end at multiples of 64 with 64+ rows compute every row as a cold prefill does (gated

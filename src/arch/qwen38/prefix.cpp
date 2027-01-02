@@ -112,6 +112,9 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
       r.ev[c] = q.memcpy(r.host[c], stage, total);
       r.ev_valid[c] = true;
     }
+    // The VRAM <-> host legs move exactly `total` bytes per card (a save reads them out, a restore writes them
+    // back; the stage sits in VRAM, so its two legs cost no PCIe).
+    host_xfer_bytes_.fetch_add(total, std::memory_order_relaxed);
   }
 }
 

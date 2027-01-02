@@ -536,6 +536,9 @@ class Model {
   // either the slot continues with a prefill call at the snapshot's position. live_ok: the slot's own state can take a
   // prefill call (after a prefill, or after decode steps whose last accept count the next call replays).
   size_t snap_bytes(int c) const;
+  // Bytes the prefix cache's snapshots have moved across PCIe (VRAM <-> its pinned host memory) since startup: every
+  // snap_copy moves one card's whole snapshot in one direction. The gauge the UI derives MB/s from.
+  uint64_t host_xfer_bytes() const { return host_xfer_bytes_.load(std::memory_order_relaxed); }
   int snap_capacity() const { return snap_cap_; }
   int snap_save(int slot);  // an id, -1 = every snapshot in use (or no store)
   // Pins the host buffers of up to n more snapshot ids ahead of their first use (the engine finishes this at startup
@@ -1255,6 +1258,7 @@ class Model {
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
   int32_t *fork_pages_[kMaxCards] = {};
+  std::atomic<uint64_t> host_xfer_bytes_{0};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_wait(SnapRec &r, bool throw_err = true);
   void snap_copy(int slot, SnapRec &r, bool save);

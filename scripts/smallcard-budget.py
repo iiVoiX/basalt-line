@@ -9,6 +9,9 @@ config numbers. An ESTIMATE until a capped B70 run measures it (docs/SMALLCARD.m
 
   scripts/smallcard-budget.py                      the tables for 12 and 16 GB
   scripts/smallcard-budget.py --card 11.8 --context 65536 --reserve 0.75 --json
+  scripts/smallcard-budget.py --card 15.8 --context 1048576 --kv-vram-tokens 65536 --drafter
+                                                   the tiered 1M preset (small16-1m): only the 64K VRAM window is
+                                                   budgeted on the card, the rest is checked against host RAM
   scripts/smallcard-budget.py --wsl                the Pro B50 under WSL2 (docs/wsl.md): the engine estimates the
                                                    free VRAM from the card's total less a margin
 """
@@ -48,6 +51,10 @@ def dense_gib(embed_on_host=True):
 EXPERT_BYTES = 3 * (2048 * 512 // 2 + 2048 * 512 // 128 * 2)  # int4 codes + fp16 g128 scales, gate / up / down
 ALL_EXPERTS = L * 256
 KV_BYTES_PER_TOKEN = FULL * ((1.5 * 2 * 256 + (4 + 2 * 8) * 2) + 128 * 2 / 4)  # int8-v4 KV + indexer keys, per token
+# The Muse Glimmer rotated int4 KV (QsaKv::i4, docs/muse-gpu-preview.md) on its way to the qwen38 attention kernels:
+# int4 codes with one bf16 scale + zero per 64 dims = 0.5625 B per K element (half of int8's 1.0; the V, scales and
+# indexer keys are shared with int8-v4). 1M tokens: ~8.3 GiB -> ~5.1 GiB, and half as much over PCIe when spilling.
+KV_BYTES_PER_TOKEN_I4 = FULL * (0.5625 * 1.5 * 2 * 256 + (4 + 2 * 8) * 2 + 128 * 2 / 4)
 
 
 def runtime_gib(slots, chunk, step_rows64=False):  # qwen38/serve.cpp kRuntimeGiB (fitted to loads)
@@ -60,16 +67,28 @@ B50_L0_GIB = 14.30  # the Pro B50's Level Zero total (include/xenithium/util/car
                     # (default 1.0; docs/wsl.md). The 15.8 of the table row is what a native run may use.
 
 
-def budget(card_gib, context, slots=1, reserve=0.75, chunk=1024, spare=32, cold_stage=128, drafter=False):
+def budget(card_gib, context, slots=1, reserve=0.75, chunk=1024, spare=32, cold_stage=128, drafter=False,
+           kv_vram=0, kv_i4=False, host_gib=64.0, ple_gib=21.1, prefix_gib=0.0):
+    """kv_vram > 0 tiers the KV (models/presets/qwen4-35b-a3b-small16-1m.env): only the newest kv_vram tokens form
+    the VRAM hot window that counts against card_gib; the older blocks are checked against host RAM instead
+    (host_gib less the resident PLE table ple_gib and the cold experts' share — 64 - 21.1 - ~5.9 at 1M)."""
     d = dense_gib()
     rt = runtime_gib(slots, chunk)
-    kv = KV_BYTES_PER_TOKEN * context * slots / GIB
+    bpt = KV_BYTES_PER_TOKEN_I4 if kv_i4 else KV_BYTES_PER_TOKEN
+    total = context * slots
+    window = min(total, kv_vram) if kv_vram > 0 else total
+    kv = bpt * window / GIB  # the VRAM hot window's share of the card
+    kv_host = bpt * (total - window) / GIB  # spillover: pinned host RAM, zero-copy PCIe-DMA (Tier-2 beyond that)
     exch = spare * EXPERT_BYTES / GIB  # the live exchange's spare blobs
     stage = cold_stage * EXPERT_BYTES / GIB  # the prompt reads' cold-expert stage
     room = card_gib - d - rt - reserve - kv - exch - stage - (DRAFTER_GIB if drafter else 0.0)
     hot = max(0, min(ALL_EXPERTS, int(room * GIB / EXPERT_BYTES)))
-    return dict(card=card_gib, drafter=DRAFTER_GIB if drafter else 0.0, dense=d, runtime=rt, reserve=reserve, kv=kv, kv_tokens=context * slots, exchange=exch, stage=stage,
-                room_for_hot=room, hot=hot, hot_share=hot / ALL_EXPERTS, cold_gib=(ALL_EXPERTS - hot) * EXPERT_BYTES / GIB)
+    cold_gib = (ALL_EXPERTS - hot) * EXPERT_BYTES / GIB
+    host_free = host_gib - ple_gib - cold_gib  # what the host has left for KV spillover + the prefix cache
+    return dict(card=card_gib, drafter=DRAFTER_GIB if drafter else 0.0, dense=d, runtime=rt, reserve=reserve, kv=kv,
+                kv_host=kv_host, kv_tokens=total, kv_vram_tokens=window, exchange=exch, stage=stage,
+                room_for_hot=room, hot=hot, hot_share=hot / ALL_EXPERTS, cold_gib=cold_gib,
+                host_free=host_free, host_fits=(kv_host + prefix_gib) <= host_free)
 
 
 def speed(b, card_bw_gbs, pcie_gbs, hit):
@@ -101,9 +120,16 @@ def speed_drafted(b, card_bw_gbs, pcie_gbs, accept=ACCEPT, union=UNION):
 
 
 def table():
+    rows_spec = (
+        ("12 GB (B580)", 11.8, 65536, 453, 10.0, {}),
+        ("16 GB (Pro B50)", 15.8, 131072, 222, 12.0, {}),
+        # the tiered 1M preset (models/presets/qwen4-35b-a3b-small16-1m.env): the 64K VRAM window is the only KV on
+        # the card; the rest is checked against 64 GB of host RAM less the resident PLE table and the cold experts
+        ("16 GB (Pro B50), 1M tiered", 15.8, 1048576, 222, 12.0, {"kv_vram": 65536, "prefix_gib": 4.0}),
+    )
     out = []
-    for name, cap, ctx, bw, pcie in (("12 GB (B580)", 11.8, 65536, 453, 10.0), ("16 GB (Pro B50)", 15.8, 131072, 222, 12.0)):
-        b = budget(cap, ctx, drafter=DRAFT)
+    for name, cap, ctx, bw, pcie, kw in rows_spec:
+        b = budget(cap, ctx, drafter=DRAFT, **kw)
         out.append((name, b, [(h, speed(b, bw, pcie, h)) for h in (0.80, 0.90, 0.95, 0.97)], speed_drafted(b, bw, pcie)))
     return out
 
@@ -116,6 +142,14 @@ def main():
     ap.add_argument("--reserve", type=float, help="GiB kept for the allocator (default 0.75)")
     ap.add_argument("--chunk", type=int, help="prefill chunk rows (default 1024)")
     ap.add_argument("--drafter", action="store_true", help="budget the DFlash 2 drafter (the presets have it on)")
+    ap.add_argument("--kv-vram-tokens", type=int, default=0,
+                    help="the VRAM hot window of the tiered KV (XEN_KV_VRAM_TOKENS; the small16-1m preset: 65536); "
+                         "0 = the whole context on the card. The older blocks are then checked against host RAM")
+    ap.add_argument("--kv", choices=("int8-v4", "i4"), default="int8-v4",
+                    help="the KV quantization: int8-v4 today, i4 = the rotated int4 KV (QsaKv::i4) ~40 %% smaller")
+    ap.add_argument("--host-gib", type=float, default=64.0, help="host RAM total (default 64.0)")
+    ap.add_argument("--ple-gib", type=float, default=21.1, help="the resident PLE table in host RAM (XEN_PLE_RESIDENT=1; 0 = read from disk)")
+    ap.add_argument("--prefix-cache-gib", type=float, default=0.0, help="the prefix cache's pinned host RAM (XEN_PREFIX_CACHE_GIB)")
     ap.add_argument("--wsl", action="store_true", help="the Pro B50 under WSL2 (docs/wsl.md): budget from the card's "
                         "Level Zero total less a margin, next to the native row; context 131072, the small16 preset")
     ap.add_argument("--margin", type=float, default=None, help="GiB kept below the estimate besides what the server holds "
@@ -149,14 +183,31 @@ def main():
         ap.error("--margin belongs to --wsl (the WSL2 VRAM estimate)")
     if a.card is not None:
         b = budget(a.card, 65536 if a.context is None else a.context, 1 if a.slots is None else a.slots,
-                   0.75 if a.reserve is None else a.reserve, 1024 if a.chunk is None else a.chunk, drafter=a.drafter)
-        print(json.dumps(b, indent=1) if a.json else "\n".join(f"{k:14s}{v:10.3f}" if isinstance(v, float) else f"{k:14s}{v:10d}" for k, v in b.items()))
+                   0.75 if a.reserve is None else a.reserve, 1024 if a.chunk is None else a.chunk, drafter=a.drafter,
+                   kv_vram=a.kv_vram_tokens, kv_i4=a.kv == "i4", host_gib=a.host_gib, ple_gib=a.ple_gib,
+                   prefix_gib=a.prefix_cache_gib)
+        if a.json:
+            print(json.dumps(b, indent=1))
+        else:
+            def fmt(k, v):  # bools are ints to Python: name them, never print 1 / 0
+                if isinstance(v, bool):
+                    return f"{k:14s}{'yes':>10s}"
+                return f"{k:14s}{v:10.3f}" if isinstance(v, float) else f"{k:14s}{v:10d}"
+            lines = [fmt(k, v) for k, v in b.items()]
+            if b["kv_host"] > 0:
+                lines.insert(lines.index(next(l for l in lines if l.startswith("kv "))) + 1,
+                             f"{'host RAM left':14s}{b['host_free']:7.2f} GiB of {a.host_gib:.1f}"
+                             f" (spillover {b['kv_host']:.2f} GiB -> {'fits' if b['host_fits'] else 'DOES NOT fit'})")
+            print("\n".join(lines))
         return 0
     for name, b, rows, dr in table():
         print(f"\n{name}: card {b['card']} GiB, context {b['kv_tokens']:,}")
         for k in ("dense", "runtime", "reserve", "kv", "exchange", "stage", "room_for_hot"):
             print(f"  {k:14s}{b[k]:7.2f} GiB")
         print(f"  hot experts   {b['hot']:7,d} of {ALL_EXPERTS:,} ({b['hot_share']*100:.0f} %), cold in host RAM {b['cold_gib']:.1f} GiB")
+        if b["kv_host"] > 0:
+            print(f"  KV spillover {b['kv_host']:7.2f} GiB past the {b['kv_vram_tokens']:,}-token VRAM window into host RAM;"
+                  f" {b['host_free']:.1f} GiB of host free after PLE + cold experts -> {'fits' if b['host_fits'] else 'DOES NOT fit'}")
         for h, s in rows:
             print(f"  hit {h:.2f}: {s['miss_mb']:6.1f} MB/token over PCIe -> {s['tok_s']:5.1f} tok/s")
         print(f"  drafted ({b['drafter']:.2f} GiB drafter, hot share above): plain {dr['plain']:.0f} -> {dr['tok_s']:.0f} tok/s ({dr['lo']:.0f}-{dr['hi']:.0f}), {dr['step_ms']:.1f} ms a step")

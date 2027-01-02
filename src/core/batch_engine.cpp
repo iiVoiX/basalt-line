@@ -2069,6 +2069,7 @@ void BatchEngine::kv_stats() {
   stats_.kv_used_tokens = pool > 0 ? pool - m_.kv_free_tokens() : 0;
   stats_.kv_fill_tokens = pool > 0 ? -1 : m_.kv_fill_tokens();
   stats_.kv_slot_tokens = static_cast<int64_t>(m_.slots()) * m_.capacity();
+  stats_.host_xfer_bytes = m_.host_xfer_bytes();  // the model's own cumulative gauge (a prefix cache: PCIe VRAM <-> host RAM)
 }
 
 // Every member's first token of a finished call for several requests, read before anything reuses the head
